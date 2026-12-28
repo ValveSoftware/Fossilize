@@ -911,6 +911,9 @@ struct ThreadedReplayer : StateCreatorInterface
 
 	void reset_memory_context_pipeline_cache(unsigned index)
 	{
+		if (index == SHADER_MODULE_MEMORY_CONTEXT)
+			return;
+
 		if (memory_context_pipeline_cache[index])
 			vkDestroyPipelineCache(device->get_device(), memory_context_pipeline_cache[index], nullptr);
 		memory_context_pipeline_cache[index] = VK_NULL_HANDLE;
@@ -935,7 +938,8 @@ struct ThreadedReplayer : StateCreatorInterface
 
 		if (queued_count[index] == completed_count[index])
 		{
-			reset_memory_context_pipeline_cache(index);
+			if (index != SHADER_MODULE_MEMORY_CONTEXT && !disk_pipeline_cache && !memory_context_pipeline_cache[index])
+				reset_memory_context_pipeline_cache(index);
 			return;
 		}
 
@@ -2509,14 +2513,22 @@ struct ThreadedReplayer : StateCreatorInterface
 
 				if (i == 0 && module_identifier_db)
 				{
-					VkShaderModuleIdentifierEXT ident = { VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT };
-					vkGetShaderModuleIdentifierEXT(device->get_device(), *module, &ident);
-					std::lock_guard<std::mutex> holder{module_identifier_db_mutex};
-					if (!module_identifier_db->has_entry(RESOURCE_SHADER_MODULE, hash))
+					bool needs_ident = false;
 					{
-						module_identifier_db->write_entry(RESOURCE_SHADER_MODULE, hash,
-						                                  ident.identifier, ident.identifierSize,
-						                                  PAYLOAD_WRITE_COMPUTE_CHECKSUM_BIT);
+						std::lock_guard<std::mutex> holder{module_identifier_db_mutex};
+						needs_ident = !module_identifier_db->has_entry(RESOURCE_SHADER_MODULE, hash);
+					}
+					if (needs_ident)
+					{
+						VkShaderModuleIdentifierEXT ident = { VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT };
+						vkGetShaderModuleIdentifierEXT(device->get_device(), *module, &ident);
+						std::lock_guard<std::mutex> holder{module_identifier_db_mutex};
+						if (!module_identifier_db->has_entry(RESOURCE_SHADER_MODULE, hash))
+						{
+							module_identifier_db->write_entry(RESOURCE_SHADER_MODULE, hash,
+							                                  ident.identifier, ident.identifierSize,
+							                                  PAYLOAD_WRITE_COMPUTE_CHECKSUM_BIT);
+						}
 					}
 				}
 
@@ -3283,8 +3295,11 @@ struct ThreadedReplayer : StateCreatorInterface
 				work.push_back({get_order_index(ENQUEUE_SHADER_MODULE_SECONDARY_OFFSET),
 				                [this, &pipelines, &parents, parsed_parents, hash_offset, start_index]()
 				                {
+					                if (parsed_parents->empty() && parents.empty())
+						                return;
+
 					                unordered_set<Hash> dependencies;
-					                while (true)
+					                while (!parsed_parents->empty())
 					                {
 						                // Wait until all parent pipelines have been parsed.
 						                sync_worker_memory_context(PARENT_PIPELINE_MEMORY_CONTEXT);
@@ -3301,10 +3316,10 @@ struct ThreadedReplayer : StateCreatorInterface
 											if (itr != parents.end())
 												enqueue_parent_pipelines(itr->second, pipelines, parents, *parsed_parents);
 						                }
-
-						                if (parsed_parents->empty())
-							                break;
 					                }
+
+					                if (parents.empty())
+						                return;
 
 					                // Queue up all shader modules if somehow the shader modules used by parent pipelines differ from children ...
 					                for (auto &parent : parents)
@@ -3398,6 +3413,9 @@ struct ThreadedReplayer : StateCreatorInterface
 
 			work.push_back({ get_order_index(ENQUEUE_DERIVED_PIPELINES_OFFSET),
 			                 [this, &pipelines, derived, &parents, memory_index, hash_offset, start_index]() {
+				                 if (derived->empty() && parents.empty())
+					                 return;
+
 				                 // Go over all pipelines. If there are no further dependencies to resolve, we can go ahead and queue them up.
 				                 // If an entry exists in pipelines, we have queued up that hash earlier, but it might not be done compiling yet.
 				                 auto itr = unstable_remove_if(begin(*derived), end(*derived), [&](const DerivedInfo &info) -> bool {
@@ -3406,7 +3424,7 @@ struct ThreadedReplayer : StateCreatorInterface
 
 				                 // Wait for parent pipelines to complete.
 				                 // Only needed for first memory index.
-				                 if (memory_index == 0)
+				                 if (memory_index == 0 && !parents.empty())
 				                 {
 					                 sync_worker_memory_context(PARENT_PIPELINE_MEMORY_CONTEXT);
 
