@@ -1930,6 +1930,8 @@ struct ThreadedReplayer : StateCreatorInterface
 		});
 	}
 
+	static constexpr size_t MAX_CACHED_LIBRARY_PIPELINES = 1024;
+
 	void free_pipelines()
 	{
 		for (auto &pipeline : compute_pipelines)
@@ -1950,6 +1952,91 @@ struct ThreadedReplayer : StateCreatorInterface
 		compute_pipelines.clear();
 		graphics_pipelines.clear();
 		raytracing_pipelines.clear();
+		graphics_library_lru.clear();
+		raytracing_library_lru.clear();
+		retained_graphics_libraries.clear();
+		retained_raytracing_libraries.clear();
+	}
+
+	void prune_pipeline_map(std::unordered_map<Hash, VkPipeline> &pipelines,
+	                        size_t &cleared_count,
+	                        std::unordered_map<Hash, uint64_t> &library_lru,
+	                        std::unordered_set<Hash> &retained_libraries,
+	                        size_t max_cached_libraries)
+	{
+		for (auto itr = pipelines.begin(); itr != pipelines.end(); )
+		{
+			if (itr->second == VK_NULL_HANDLE)
+			{
+				cleared_count++;
+				library_lru.erase(itr->first);
+				itr = pipelines.erase(itr);
+			}
+			else
+			{
+				if (library_lru.count(itr->first) == 0)
+					library_lru[itr->first] = ++library_lru_counter;
+				++itr;
+			}
+		}
+
+		if (pipelines.size() > max_cached_libraries)
+		{
+			std::vector<std::pair<uint64_t, Hash>> lru_entries;
+			lru_entries.reserve(pipelines.size());
+			for (const auto &entry : pipelines)
+			{
+				auto lru_itr = library_lru.find(entry.first);
+				uint64_t stamp = (lru_itr != library_lru.end()) ? lru_itr->second : 0;
+				lru_entries.emplace_back(stamp, entry.first);
+			}
+
+			size_t to_evict = pipelines.size() - max_cached_libraries;
+			std::nth_element(lru_entries.begin(), lru_entries.begin() + to_evict, lru_entries.end());
+			for (size_t i = 0; i < to_evict; i++)
+			{
+				Hash h = lru_entries[i].second;
+				auto pitr = pipelines.find(h);
+				if (pitr != pipelines.end())
+				{
+					if (pitr->second != VK_NULL_HANDLE)
+						vkDestroyPipeline(device->get_device(), pitr->second, nullptr);
+					pipelines.erase(pitr);
+					cleared_count++;
+				}
+				library_lru.erase(h);
+			}
+		}
+
+		retained_libraries.clear();
+		for (const auto &entry : pipelines)
+			retained_libraries.insert(entry.first);
+	}
+
+	void prune_pipelines()
+	{
+		for (auto &pipeline : compute_pipelines)
+			if (pipeline.second)
+				vkDestroyPipeline(device->get_device(), pipeline.second, nullptr);
+		compute_pipelines_cleared += compute_pipelines.size();
+		compute_pipelines.clear();
+
+		prune_pipeline_map(graphics_pipelines, graphics_pipelines_cleared,
+		                   graphics_library_lru, retained_graphics_libraries,
+		                   MAX_CACHED_LIBRARY_PIPELINES);
+		prune_pipeline_map(raytracing_pipelines, raytracing_pipelines_cleared,
+		                   raytracing_library_lru, retained_raytracing_libraries,
+		                   MAX_CACHED_LIBRARY_PIPELINES);
+	}
+
+	std::unordered_set<Hash> &get_retained_libraries(ResourceTag tag)
+	{
+		return (tag == RESOURCE_RAYTRACING_PIPELINE) ? retained_raytracing_libraries : retained_graphics_libraries;
+	}
+
+	std::unordered_map<Hash, uint64_t> &get_library_lru(ResourceTag tag)
+	{
+		return (tag == RESOURCE_RAYTRACING_PIPELINE) ? raytracing_library_lru : graphics_library_lru;
 	}
 
 	bool validate_validation_cache_header(const vector<uint8_t> &blob) const
@@ -3010,7 +3097,16 @@ struct ThreadedReplayer : StateCreatorInterface
 		// it's not necessarily complete yet!
 		bool is_outside_range = pipelines.count(h) == 0;
 
-		if (is_outside_range && parsed_parents.count(h) == 0)
+		if (!is_outside_range)
+		{
+			auto tag = DerivedInfo::get_tag();
+			get_library_lru(tag)[h] = ++library_lru_counter;
+			if (get_retained_libraries(tag).count(h) == 0)
+				needs_primary_pipeline_sync = true;
+			return;
+		}
+
+		if (parsed_parents.count(h) == 0)
 		{
 			{
 				lock_guard<mutex> holder(hash_lock);
@@ -3153,7 +3249,9 @@ struct ThreadedReplayer : StateCreatorInterface
 				                 for (unsigned index = hash_offset; index < hash_offset + to_submit; index++)
 				                 {
 					                 auto tag = DerivedInfo::get_tag();
-					                 if (cached_blobs[tag].count(hashes[index]) != 0)
+					                 if (cached_blobs[tag].count(hashes[index]) != 0 ||
+					                     (loop_count == 1 && tag != RESOURCE_COMPUTE_PIPELINE &&
+					                      get_retained_libraries(tag).count(hashes[index]) != 0))
 					                 {
 						                 // Do not do anything with this pipeline.
 						                 // Need to check here which is not optimal, since we need to maintain a stable pipeline index
@@ -3180,8 +3278,6 @@ struct ThreadedReplayer : StateCreatorInterface
 					                 }
 					                 else
 					                 {
-						                 // We are going to free all existing parent pipelines, so we cannot reuse
-						                 // any pipeline that was already compiled.
 						                 PipelineWorkItem work_item;
 						                 work_item.hash = hashes[index];
 						                 work_item.tag = DerivedInfo::get_tag();
@@ -3229,13 +3325,12 @@ struct ThreadedReplayer : StateCreatorInterface
 							                 per_thread.per_thread_replayers[SHADER_MODULE_MEMORY_CONTEXT].forget_handle_references();
 
 									 // We also know that pipelines are not being compiled,
-									 // so we can free pipelines.
-									 // When using graphics pipeline libraries, most pipelines
-									 // will be "parent" pipelines, which leads to excessive memory bloat
-									 // if we keep them around indefinitely.
-					                 free_pipelines();
+									 // so we can prune completed leaf pipelines and evict
+									 // excess library pipelines beyond the bounded LRU cache.
+					                 prune_pipelines();
 
 					                 parents.clear();
+					                 needs_primary_pipeline_sync = false;
 
 					                 // We might have to replay the same pipeline multiple times,
 					                 // forget handle references.
@@ -3275,6 +3370,19 @@ struct ThreadedReplayer : StateCreatorInterface
 				                 {
 					                 if (item.info)
 					                 {
+						                 auto tag = DerivedInfo::get_tag();
+						                 if (loop_count == 1 && tag != RESOURCE_COMPUTE_PIPELINE &&
+						                     get_retained_libraries(tag).count(item.hash) != 0)
+						                 {
+							                 if (opts.control_block)
+							                 {
+								                 if (tag == RESOURCE_GRAPHICS_PIPELINE)
+									                 opts.control_block->cached_graphics.fetch_add(1, std::memory_order_relaxed);
+								                 else if (tag == RESOURCE_RAYTRACING_PIPELINE)
+									                 opts.control_block->cached_raytracing.fetch_add(1, std::memory_order_relaxed);
+							                 }
+							                 continue;
+						                 }
 						                 resolve_shader_modules(item.info);
 						                 enqueue_pipeline(item.hash, item.info, item.pipeline,
 						                                  item.index + hash_offset + start_index, memory_index);
@@ -3296,7 +3404,15 @@ struct ThreadedReplayer : StateCreatorInterface
 				                [this, &pipelines, &parents, parsed_parents, hash_offset, start_index]()
 				                {
 					                if (parsed_parents->empty() && parents.empty())
+					                {
+						                if (needs_primary_pipeline_sync)
+						                {
+							                for (unsigned i = 0; i < NUM_PIPELINE_MEMORY_CONTEXTS; i++)
+								                sync_worker_memory_context(i);
+							                needs_primary_pipeline_sync = false;
+						                }
 						                return;
+					                }
 
 					                unordered_set<Hash> dependencies;
 					                while (!parsed_parents->empty())
@@ -3319,7 +3435,15 @@ struct ThreadedReplayer : StateCreatorInterface
 					                }
 
 					                if (parents.empty())
+					                {
+						                if (needs_primary_pipeline_sync)
+						                {
+							                for (unsigned i = 0; i < NUM_PIPELINE_MEMORY_CONTEXTS; i++)
+								                sync_worker_memory_context(i);
+							                needs_primary_pipeline_sync = false;
+						                }
 						                return;
+					                }
 
 					                // Queue up all shader modules if somehow the shader modules used by parent pipelines differ from children ...
 					                for (auto &parent : parents)
@@ -3384,6 +3508,7 @@ struct ThreadedReplayer : StateCreatorInterface
 					                // so we need to wait for all normal memory contexts.
 					                for (unsigned i = 0; i < NUM_PIPELINE_MEMORY_CONTEXTS; i++)
 						                sync_worker_memory_context(i);
+					                needs_primary_pipeline_sync = false;
 
 					                uint32_t prev_depth = UINT32_MAX;
 					                for (auto &parent : ordered_parents)
@@ -3435,6 +3560,7 @@ struct ThreadedReplayer : StateCreatorInterface
 				                 }
 
 				                 // Now we can enqueue pipeline compilation with correct pipeline handles.
+				                 auto tag = DerivedInfo::get_tag();
 				                 for (auto i = itr; i != end(*derived); ++i)
 				                 {
 					                 // itr always removes parent pipelines because they were already compiled
@@ -3443,6 +3569,18 @@ struct ThreadedReplayer : StateCreatorInterface
 					                 // compiling them twice.
 					                 if (i->info && parents.count(i->hash) == 0)
 					                 {
+						                 if (loop_count == 1 && tag != RESOURCE_COMPUTE_PIPELINE &&
+						                     get_retained_libraries(tag).count(i->hash) != 0)
+						                 {
+							                 if (opts.control_block)
+							                 {
+								                 if (tag == RESOURCE_GRAPHICS_PIPELINE)
+									                 opts.control_block->cached_graphics.fetch_add(1, std::memory_order_relaxed);
+								                 else if (tag == RESOURCE_RAYTRACING_PIPELINE)
+									                 opts.control_block->cached_raytracing.fetch_add(1, std::memory_order_relaxed);
+							                 }
+							                 continue;
+						                 }
 						                 resolve_shader_modules(i->info);
 						                 resolve_pipelines(*i, pipelines);
 						                 enqueue_pipeline(i->hash, i->info, i->pipeline,
@@ -3458,7 +3596,6 @@ struct ThreadedReplayer : StateCreatorInterface
 
 					                 if (opts.control_block)
 					                 {
-						                 auto tag = DerivedInfo::get_tag();
 						                 if (tag == RESOURCE_GRAPHICS_PIPELINE)
 							                 opts.control_block->skipped_graphics.fetch_add(skipped_count, std::memory_order_relaxed);
 						                 else if (tag == RESOURCE_COMPUTE_PIPELINE)
@@ -3520,6 +3657,12 @@ struct ThreadedReplayer : StateCreatorInterface
 	std::unordered_map<Hash, VkPipeline> compute_pipelines;
 	std::unordered_map<Hash, VkPipeline> graphics_pipelines;
 	std::unordered_map<Hash, VkPipeline> raytracing_pipelines;
+	std::unordered_map<Hash, uint64_t> graphics_library_lru;
+	std::unordered_map<Hash, uint64_t> raytracing_library_lru;
+	std::unordered_set<Hash> retained_graphics_libraries;
+	std::unordered_set<Hash> retained_raytracing_libraries;
+	uint64_t library_lru_counter = 0;
+	bool needs_primary_pipeline_sync = false;
 	size_t compute_pipelines_cleared = 0;
 	size_t graphics_pipelines_cleared = 0;
 	size_t raytracing_pipelines_cleared = 0;

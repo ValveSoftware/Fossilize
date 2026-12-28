@@ -983,8 +983,15 @@ static int run_master_process(const VulkanDevice::Options &opts,
 	Global::databases = databases;
 	unsigned processes = replayer_opts.num_threads;
 
-	// Split shader cache overhead across all processes.
-	Global::base_replayer_options.shader_cache_size_mb /= max(Global::base_replayer_options.num_threads, 1u);
+	// Split shader cache overhead across all processes, keeping a sensible per-process
+	// floor so high core counts do not starve each child's shader module LRU cache.
+	if (Global::base_replayer_options.shader_cache_size_mb > 0)
+	{
+		unsigned per_proc = Global::base_replayer_options.shader_cache_size_mb /
+		                    max(Global::base_replayer_options.num_threads, 1u);
+		unsigned floor_mb = min(Global::base_replayer_options.shader_cache_size_mb, 32u);
+		Global::base_replayer_options.shader_cache_size_mb = max(per_proc, floor_mb);
+	}
 	Global::base_replayer_options.num_threads = 1;
 
 	// Try to map the shared control block.
