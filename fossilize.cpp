@@ -105,9 +105,17 @@ struct HashedInfo
 
 static Value uint64_string(uint64_t value, Allocator &alloc)
 {
-	char str[17]; // 16 digits + null
-	sprintf(str, "%016" PRIx64, value);
-	return Value(str, alloc);
+	static const char hex_digits[16] = {
+		'0', '1', '2', '3', '4', '5', '6', '7',
+		'8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+	};
+	char str[16];
+	for (int i = 15; i >= 0; i--)
+	{
+		str[i] = hex_digits[value & 0xfu];
+		value >>= 4;
+	}
+	return Value(str, 16, alloc);
 }
 
 struct GlobalStateInfo
@@ -254,6 +262,8 @@ struct StateReplayer::Impl
 {
 	bool parse(StateCreatorInterface &iface, DatabaseInterface *resolver, const void *buffer, size_t size) FOSSILIZE_WARN_UNUSED;
 	ScratchAllocator allocator;
+	Document parse_doc;
+	bool parse_doc_in_use = false;
 
 	std::unordered_map<Hash, VkSampler> replayed_samplers;
 	std::unordered_map<Hash, VkDescriptorSetLayout> replayed_descriptor_set_layouts;
@@ -421,6 +431,8 @@ struct StateRecorder::Impl
 	ScratchAllocator allocator;
 	ScratchAllocator temp_allocator;
 	ScratchAllocator ycbcr_temp_allocator;
+	mutable Document serialize_doc;
+	mutable StringBuffer serialize_string_buffer;
 	DatabaseInterface *database_iface = nullptr;
 	DatabaseInterface *module_identifier_database_iface = nullptr;
 	DatabaseInterface *pipeline_use_database_iface = nullptr;
@@ -2936,41 +2948,37 @@ static uint8_t *decode_base64(ScratchAllocator &allocator, const char *data, siz
 	auto *buf = static_cast<uint8_t *>(allocator.allocate_raw(length, 16));
 	auto *ptr = buf;
 
-	const auto base64_index = [](char c) -> uint32_t {
-		if (c >= 'A' && c <= 'Z')
-			return uint32_t(c - 'A');
-		else if (c >= 'a' && c <= 'z')
-			return uint32_t(c - 'a') + 26;
-		else if (c >= '0' && c <= '9')
-			return uint32_t(c - '0') + 52;
-		else if (c == '+')
-			return 62;
-		else if (c == '/')
-			return 63;
-		else
-			return 0;
+	static const uint8_t b64_lut[256] = {
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,62,0,0,0,63, 52,53,54,55,56,57,58,59,60,61,0,0,0,0,0,0,
+		0,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14, 15,16,17,18,19,20,21,22,23,24,25,0,0,0,0,0,
+		0,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48,49,50,51,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 	};
 
 	for (uint64_t i = 0; i < length; )
 	{
-		char c0 = *data++;
+		uint8_t c0 = static_cast<uint8_t>(*data++);
 		if (c0 == '\0')
 			break;
-		char c1 = *data++;
+		uint8_t c1 = static_cast<uint8_t>(*data++);
 		if (c1 == '\0')
 			break;
-		char c2 = *data++;
+		uint8_t c2 = static_cast<uint8_t>(*data++);
 		if (c2 == '\0')
 			break;
-		char c3 = *data++;
+		uint8_t c3 = static_cast<uint8_t>(*data++);
 		if (c3 == '\0')
 			break;
 
 		uint32_t values =
-				(base64_index(c0) << 18) |
-				(base64_index(c1) << 12) |
-				(base64_index(c2) << 6) |
-				(base64_index(c3) << 0);
+				(uint32_t(b64_lut[c0]) << 18) |
+				(uint32_t(b64_lut[c1]) << 12) |
+				(uint32_t(b64_lut[c2]) << 6) |
+				(uint32_t(b64_lut[c3]) << 0);
 
 		unsigned outbytes = 3;
 		if (c2 == '=' && c3 == '=')
@@ -2999,7 +3007,33 @@ static uint8_t *decode_base64(ScratchAllocator &allocator, const char *data, siz
 
 static uint64_t string_to_uint64(const char* str)
 {
-	return strtoull(str, nullptr, 16);
+	static const int8_t hex_lut[256] = {
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+		-1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	};
+	uint64_t v = 0;
+	for (;;)
+	{
+		int8_t d = hex_lut[static_cast<uint8_t>(*str++)];
+		if (d < 0)
+			break;
+		v = (v << 4) | static_cast<uint64_t>(d);
+	}
+	return v;
 }
 
 const char *StateReplayer::Impl::duplicate_string(const char *str, size_t len)
@@ -6344,7 +6378,8 @@ bool StateReplayer::Impl::parse(StateCreatorInterface &iface, DatabaseInterface 
 	// All data after a string terminating '\0' is considered binary payload
 	// which can be read for various purposes (SPIR-V varint for example).
 	const uint8_t *buffer = static_cast<const uint8_t *>(buffer_);
-	auto itr = find(buffer, buffer + total_size, '\0');
+	const void *nul_ptr = memchr(buffer, '\0', total_size);
+	const uint8_t *itr = nul_ptr ? static_cast<const uint8_t *>(nul_ptr) : (buffer + total_size);
 	const uint8_t *varint_buffer = nullptr;
 	size_t varint_size = 0;
 	size_t json_size = itr - buffer;
@@ -6355,7 +6390,30 @@ bool StateReplayer::Impl::parse(StateCreatorInterface &iface, DatabaseInterface 
 		varint_size = (buffer + total_size) - varint_buffer;
 	}
 
-	Document doc;
+	struct ParseDocGuard
+	{
+		bool &flag;
+		bool owned;
+		explicit ParseDocGuard(bool &f) : flag(f), owned(!f)
+		{
+			if (owned)
+				flag = true;
+		}
+		~ParseDocGuard()
+		{
+			if (owned)
+				flag = false;
+		}
+	};
+
+	Document fallback_doc;
+	ParseDocGuard doc_guard(parse_doc_in_use);
+	Document &doc = doc_guard.owned ? parse_doc : fallback_doc;
+	if (doc_guard.owned)
+	{
+		doc.SetNull();
+		doc.GetAllocator().Clear();
+	}
 	doc.Parse(reinterpret_cast<const char *>(buffer), json_size);
 
 	if (doc.HasParseError())
@@ -9727,53 +9785,37 @@ void StateRecorder::Impl::record_task(StateRecorder *recorder, bool looping)
 	}
 }
 
-static char base64(uint32_t v)
-{
-	if (v == 63)
-		return '/';
-	else if (v == 62)
-		return '+';
-	else if (v >= 52)
-		return char('0' + (v - 52));
-	else if (v >= 26)
-		return char('a' + (v - 26));
-	else
-		return char('A' + v);
-}
-
 static std::string encode_base64(const void *data_, size_t size)
 {
+	static const char b64_table[65] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	auto *data = static_cast<const uint8_t *>(data_);
 	size_t num_chars = 4 * ((size + 2) / 3);
-	std::string ret;
-	ret.reserve(num_chars);
+	std::string ret(num_chars, '\0');
+	char *out = &ret[0];
 
-	for (size_t i = 0; i < size; i += 3)
+	size_t i = 0;
+	for (; i + 2 < size; i += 3)
 	{
-		uint32_t code = data[i] << 16;
-		if (i + 1 < size)
-			code |= data[i + 1] << 8;
-		if (i + 2 < size)
-			code |= data[i + 2] << 0;
+		uint32_t code = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | uint32_t(data[i + 2]);
+		out[0] = b64_table[(code >> 18) & 63];
+		out[1] = b64_table[(code >> 12) & 63];
+		out[2] = b64_table[(code >> 6) & 63];
+		out[3] = b64_table[code & 63];
+		out += 4;
+	}
 
-		auto c0 = base64((code >> 18) & 63);
-		auto c1 = base64((code >> 12) & 63);
-		auto c2 = base64((code >>  6) & 63);
-		auto c3 = base64((code >>  0) & 63);
+	if (i < size)
+	{
+		uint32_t code = uint32_t(data[i]) << 16;
+		bool has_second = (i + 1 < size);
+		if (has_second)
+			code |= uint32_t(data[i + 1]) << 8;
 
-		auto outbytes = std::min(size - i, size_t(3));
-		if (outbytes == 1)
-		{
-			c2 = '=';
-			c3 = '=';
-		}
-		else if (outbytes == 2)
-			c3 = '=';
-
-		ret.push_back(c0);
-		ret.push_back(c1);
-		ret.push_back(c2);
-		ret.push_back(c3);
+		out[0] = b64_table[(code >> 18) & 63];
+		out[1] = b64_table[(code >> 12) & 63];
+		out[2] = has_second ? b64_table[(code >> 6) & 63] : '=';
+		out[3] = '=';
 	}
 
 	return ret;
@@ -12080,7 +12122,9 @@ bool StateRecorder::Impl::register_application_link_hash(ResourceTag tag, Hash h
 
 bool StateRecorder::Impl::serialize_application_blob_link(Hash hash, ResourceTag tag, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12096,7 +12140,8 @@ bool StateRecorder::Impl::serialize_application_blob_link(Hash hash, ResourceTag
 	link.AddMember("hash", uint64_string(hash, alloc), alloc);
 	doc.AddMember("link", link, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12107,7 +12152,9 @@ bool StateRecorder::Impl::serialize_application_blob_link(Hash hash, ResourceTag
 
 bool StateRecorder::Impl::serialize_sampler(Hash hash, const VkSamplerCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12121,7 +12168,8 @@ bool StateRecorder::Impl::serialize_sampler(Hash hash, const VkSamplerCreateInfo
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("samplers", serialized_samplers, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12133,7 +12181,9 @@ bool StateRecorder::Impl::serialize_sampler(Hash hash, const VkSamplerCreateInfo
 bool StateRecorder::Impl::serialize_descriptor_set_layout(Hash hash, const VkDescriptorSetLayoutCreateInfo &create_info,
                                                           vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12147,7 +12197,8 @@ bool StateRecorder::Impl::serialize_descriptor_set_layout(Hash hash, const VkDes
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("setLayouts", layouts, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12159,7 +12210,9 @@ bool StateRecorder::Impl::serialize_descriptor_set_layout(Hash hash, const VkDes
 bool StateRecorder::Impl::serialize_pipeline_layout(Hash hash, const VkPipelineLayoutCreateInfo &create_info,
                                                     vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12173,7 +12226,8 @@ bool StateRecorder::Impl::serialize_pipeline_layout(Hash hash, const VkPipelineL
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("pipelineLayouts", layouts, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12184,7 +12238,9 @@ bool StateRecorder::Impl::serialize_pipeline_layout(Hash hash, const VkPipelineL
 
 bool StateRecorder::Impl::serialize_render_pass(Hash hash, const VkRenderPassCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12198,7 +12254,8 @@ bool StateRecorder::Impl::serialize_render_pass(Hash hash, const VkRenderPassCre
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("renderPasses", serialized_render_passes, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12209,7 +12266,9 @@ bool StateRecorder::Impl::serialize_render_pass(Hash hash, const VkRenderPassCre
 
 bool StateRecorder::Impl::serialize_render_pass2(Hash hash, const VkRenderPassCreateInfo2 &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12223,7 +12282,8 @@ bool StateRecorder::Impl::serialize_render_pass2(Hash hash, const VkRenderPassCr
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("renderPasses2", serialized_render_passes, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12234,7 +12294,9 @@ bool StateRecorder::Impl::serialize_render_pass2(Hash hash, const VkRenderPassCr
 
 bool StateRecorder::Impl::serialize_graphics_pipeline(Hash hash, const VkGraphicsPipelineCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12253,7 +12315,8 @@ bool StateRecorder::Impl::serialize_graphics_pipeline(Hash hash, const VkGraphic
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("graphicsPipelines", serialized_graphics_pipelines, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12264,7 +12327,9 @@ bool StateRecorder::Impl::serialize_graphics_pipeline(Hash hash, const VkGraphic
 
 bool StateRecorder::Impl::serialize_compute_pipeline(Hash hash, const VkComputePipelineCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12278,7 +12343,8 @@ bool StateRecorder::Impl::serialize_compute_pipeline(Hash hash, const VkComputeP
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("computePipelines", serialized_compute_pipelines, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12290,7 +12356,9 @@ bool StateRecorder::Impl::serialize_compute_pipeline(Hash hash, const VkComputeP
 bool StateRecorder::Impl::serialize_raytracing_pipeline(Hash hash, const VkRayTracingPipelineCreateInfoKHR &create_info,
                                                         std::vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12304,7 +12372,8 @@ bool StateRecorder::Impl::serialize_raytracing_pipeline(Hash hash, const VkRayTr
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("raytracingPipelines", serialized_raytracing_pipelines, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12316,7 +12385,9 @@ bool StateRecorder::Impl::serialize_raytracing_pipeline(Hash hash, const VkRayTr
 bool StateRecorder::Impl::serialize_shader_module(Hash hash, const VkShaderModuleCreateInfo &create_info,
                                                   vector<uint8_t> &blob, ScratchAllocator &blob_allocator) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12338,7 +12409,8 @@ bool StateRecorder::Impl::serialize_shader_module(Hash hash, const VkShaderModul
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("shaderModules", serialized_shader_modules, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 

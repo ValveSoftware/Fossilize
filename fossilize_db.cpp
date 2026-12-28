@@ -26,6 +26,7 @@
 #include <io.h>
 #include <fcntl.h>
 #else
+#include <errno.h>
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -1048,6 +1049,71 @@ static const uint8_t stream_reference_magic_and_version[16] = {
 	FOSSILIZE_FORMAT_VERSION,
 };
 
+static inline void format_blob_key(char *dst, ResourceTag tag, Hash hash)
+{
+	static const char hex_digits[16] = {
+		'0', '1', '2', '3', '4', '5', '6', '7',
+		'8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+	};
+	constexpr size_t tag_width = FOSSILIZE_BLOB_HASH_LENGTH - 16;
+	memset(dst, '0', tag_width);
+	uint32_t t = static_cast<uint32_t>(tag);
+	for (size_t i = tag_width; i > 0 && t != 0; i--)
+	{
+		dst[i - 1] = hex_digits[t & 0xfu];
+		t >>= 4;
+	}
+	char *h_dst = dst + tag_width;
+	for (int i = 15; i >= 0; i--)
+	{
+		h_dst[i] = hex_digits[hash & 0xfu];
+		hash >>= 4;
+	}
+}
+
+static inline uint64_t parse_hex_u64_16(const char *src)
+{
+	static const uint8_t hex_lut[256] = {
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,1,2,3,4,5,6,7,8,9,0,0,0,0,0,0,
+		0,10,11,12,13,14,15,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,10,11,12,13,14,15,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+	};
+	uint64_t v = 0;
+	for (unsigned i = 0; i < 16; i++)
+		v = (v << 4) | hex_lut[static_cast<uint8_t>(src[i])];
+	return v;
+}
+
+#ifndef _WIN32
+static inline bool pread_exact(int fd, void *dst, size_t size, uint64_t offset)
+{
+	auto *out = static_cast<uint8_t *>(dst);
+	size_t remaining = size;
+	off_t off = static_cast<off_t>(offset);
+	while (remaining > 0)
+	{
+		ssize_t n = pread(fd, out, remaining, off);
+		if (n < 0)
+		{
+			if (errno == EINTR)
+				continue;
+			return false;
+		}
+		if (n == 0)
+			return false;
+		out += n;
+		off += n;
+		remaining -= static_cast<size_t>(n);
+	}
+	return true;
+}
+#endif
+
 struct StreamArchive : DatabaseInterface
 {
 	enum { MagicSize = sizeof(stream_reference_magic_and_version) };
@@ -1172,73 +1238,138 @@ struct StreamArchive : DatabaseInterface
 
 			if (len != 0 && !shutdown_requested.load(std::memory_order_relaxed))
 			{
-				uint8_t magic[MagicSize];
-				if (fread(magic, 1, MagicSize, file) != MagicSize)
-					return false;
-
-				if (memcmp(magic, stream_reference_magic_and_version, MagicSize - 1))
-					return false;
-				int version = magic[MagicSize - 1];
-				if (version > FOSSILIZE_FORMAT_VERSION || version < FOSSILIZE_FORMAT_MIN_COMPAT_VERSION)
-					return false;
-
-				size_t offset = MagicSize;
-				size_t begin_append_offset = len;
-
-				while (offset < len)
+				bool scanned_via_mmap = false;
+#ifndef _WIN32
+				if (mode == DatabaseMode::ReadOnly && supports_mmap_prepare() && len >= MagicSize)
 				{
-					if (shutdown_requested.load(std::memory_order_relaxed))
-						return false;
-
-					begin_append_offset = offset;
-
-					PayloadHeaderRaw *header_raw = nullptr;
-					char bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH + sizeof(PayloadHeaderRaw)];
-					PayloadHeader header = {};
-
-					// Corrupt entry. Our process might have been killed before we could write all data.
-					if (offset + sizeof(bytes_to_read) > len)
+					void *mapped = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+					if (mapped != MAP_FAILED)
 					{
-						LOGW_LEVEL("Detected sliced file. Dropping entries from here.\n");
-						break;
+						scanned_via_mmap = true;
+#ifdef __linux__
+						madvise(mapped, len, MADV_SEQUENTIAL);
+#endif
+						const auto *base = static_cast<const uint8_t *>(mapped);
+						if (memcmp(base, stream_reference_magic_and_version, MagicSize - 1) != 0)
+						{
+							munmap(mapped, len);
+							return false;
+						}
+						int version = base[MagicSize - 1];
+						if (version > FOSSILIZE_FORMAT_VERSION || version < FOSSILIZE_FORMAT_MIN_COMPAT_VERSION)
+						{
+							munmap(mapped, len);
+							return false;
+						}
+
+						size_t offset = MagicSize;
+						constexpr size_t record_header_size = FOSSILIZE_BLOB_HASH_LENGTH + sizeof(PayloadHeaderRaw);
+						while (offset < len)
+						{
+							if (shutdown_requested.load(std::memory_order_relaxed))
+							{
+								munmap(mapped, len);
+								return false;
+							}
+
+							if (offset + record_header_size > len)
+							{
+								LOGW_LEVEL("Detected sliced file. Dropping entries from here.\n");
+								break;
+							}
+
+							const char *entry_key = reinterpret_cast<const char *>(base + offset);
+							PayloadHeaderRaw header_raw;
+							memcpy(&header_raw, base + offset + FOSSILIZE_BLOB_HASH_LENGTH, sizeof(header_raw));
+							PayloadHeader header = get_converted_header(header_raw);
+							offset += record_header_size;
+
+							if (offset + header.payload_size > len)
+							{
+								LOGW_LEVEL("Detected sliced file. Dropping entries from here.\n");
+								break;
+							}
+
+							auto tag = unsigned(parse_hex_u64_16(entry_key + FOSSILIZE_BLOB_HASH_LENGTH - 32));
+							if (tag < RESOURCE_COUNT)
+							{
+								uint64_t value = parse_hex_u64_16(entry_key + FOSSILIZE_BLOB_HASH_LENGTH - 16);
+								Entry entry = fill_entry(header, offset);
+								if (test_resource_filter(static_cast<ResourceTag>(tag), value))
+									seen_blobs[tag].emplace(value, entry);
+							}
+
+							offset += header.payload_size;
+						}
+						munmap(mapped, len);
 					}
-
-					// NAME + HEADER in one read
-					if (fread(bytes_to_read, 1, sizeof(bytes_to_read), file) != sizeof(bytes_to_read))
-						return false;
-					offset += sizeof(bytes_to_read);
-					header_raw = (PayloadHeaderRaw*)&bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH];
-					header = get_converted_header(*header_raw);
-
-					// Corrupt entry. Our process might have been killed before we could write all data.
-					if (offset + header.payload_size > len)
-					{
-						LOGW_LEVEL("Detected sliced file. Dropping entries from here.\n");
-						break;
-					}
-
-					char tag_str[16 + 1] = {};
-					char value_str[16 + 1] = {};
-					memcpy(tag_str, bytes_to_read + FOSSILIZE_BLOB_HASH_LENGTH - 32, 16);
-					memcpy(value_str, bytes_to_read + FOSSILIZE_BLOB_HASH_LENGTH - 16, 16);
-
-					auto tag = unsigned(strtoul(tag_str, nullptr, 16));
-					if (tag < RESOURCE_COUNT)
-					{
-						uint64_t value = strtoull(value_str, nullptr, 16);
-						Entry entry = fill_entry(header, offset);
-						if (test_resource_filter(static_cast<ResourceTag>(tag), value))
-							seen_blobs[tag].emplace(value, entry);
-					}
-
-					if (!move_offset_through_header_size(header, offset))
-						return false;
 				}
-
-				if (mode == DatabaseMode::Append && offset != len)
+#endif
+				if (!scanned_via_mmap)
 				{
-					if (fseek(file, begin_append_offset, SEEK_SET) < 0)
+					uint8_t magic[MagicSize];
+					if (fread(magic, 1, MagicSize, file) != MagicSize)
 						return false;
+
+					if (memcmp(magic, stream_reference_magic_and_version, MagicSize - 1))
+						return false;
+					int version = magic[MagicSize - 1];
+					if (version > FOSSILIZE_FORMAT_VERSION || version < FOSSILIZE_FORMAT_MIN_COMPAT_VERSION)
+						return false;
+
+					size_t offset = MagicSize;
+					size_t begin_append_offset = len;
+
+					while (offset < len)
+					{
+						if (shutdown_requested.load(std::memory_order_relaxed))
+							return false;
+
+						begin_append_offset = offset;
+
+						PayloadHeaderRaw *header_raw = nullptr;
+						char bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH + sizeof(PayloadHeaderRaw)];
+						PayloadHeader header = {};
+
+						// Corrupt entry. Our process might have been killed before we could write all data.
+						if (offset + sizeof(bytes_to_read) > len)
+						{
+							LOGW_LEVEL("Detected sliced file. Dropping entries from here.\n");
+							break;
+						}
+
+						// NAME + HEADER in one read
+						if (fread(bytes_to_read, 1, sizeof(bytes_to_read), file) != sizeof(bytes_to_read))
+							return false;
+						offset += sizeof(bytes_to_read);
+						header_raw = (PayloadHeaderRaw*)&bytes_to_read[FOSSILIZE_BLOB_HASH_LENGTH];
+						header = get_converted_header(*header_raw);
+
+						// Corrupt entry. Our process might have been killed before we could write all data.
+						if (offset + header.payload_size > len)
+						{
+							LOGW_LEVEL("Detected sliced file. Dropping entries from here.\n");
+							break;
+						}
+
+						auto tag = unsigned(parse_hex_u64_16(bytes_to_read + FOSSILIZE_BLOB_HASH_LENGTH - 32));
+						if (tag < RESOURCE_COUNT)
+						{
+							uint64_t value = parse_hex_u64_16(bytes_to_read + FOSSILIZE_BLOB_HASH_LENGTH - 16);
+							Entry entry = fill_entry(header, offset);
+							if (test_resource_filter(static_cast<ResourceTag>(tag), value))
+								seen_blobs[tag].emplace(value, entry);
+						}
+
+						if (!move_offset_through_header_size(header, offset))
+							return false;
+					}
+
+					if (mode == DatabaseMode::Append && offset != len)
+					{
+						if (fseek(file, begin_append_offset, SEEK_SET) < 0)
+							return false;
+					}
 				}
 			}
 			else
@@ -1331,13 +1462,18 @@ struct StreamArchive : DatabaseInterface
 			if ((flags & PAYLOAD_READ_RAW_FOSSILIZE_DB_BIT) != 0)
 			{
 				// Include the header.
+				size_t read_size = entry.header.payload_size + sizeof(PayloadHeaderRaw);
+#ifndef _WIN32
+				if (!pread_exact(fileno(file), blob, read_size, entry.offset - sizeof(PayloadHeaderRaw)))
+					return false;
+#else
 				ConditionalLockGuard holder(read_lock, (flags & PAYLOAD_READ_CONCURRENT_BIT) != 0);
 				if (fseek(file, entry.offset - sizeof(PayloadHeaderRaw), SEEK_SET) < 0)
 					return false;
 
-				size_t read_size = entry.header.payload_size + sizeof(PayloadHeaderRaw);
 				if (fread(blob, 1, read_size, file) != read_size)
 					return false;
+#endif
 			}
 			else
 			{
@@ -1402,17 +1538,15 @@ struct StreamArchive : DatabaseInterface
 		if (itr != end(seen_blobs[tag]))
 			return true;
 
-		char str[FOSSILIZE_BLOB_HASH_LENGTH + 1]; // 40 digits + null
-		sprintf(str, "%0*x", FOSSILIZE_BLOB_HASH_LENGTH - 16, tag);
-		sprintf(str + FOSSILIZE_BLOB_HASH_LENGTH - 16, "%016" PRIx64, hash);
-
-		if (fwrite(str, 1, FOSSILIZE_BLOB_HASH_LENGTH, file) != FOSSILIZE_BLOB_HASH_LENGTH)
-			return false;
+		uint8_t record_prefix[FOSSILIZE_BLOB_HASH_LENGTH + sizeof(PayloadHeaderRaw)];
+		format_blob_key(reinterpret_cast<char *>(record_prefix), tag, hash);
 
 		if ((flags & PAYLOAD_WRITE_RAW_FOSSILIZE_DB_BIT) != 0)
 		{
 			// The raw payload already contains the header, so just dump it straight to disk.
 			if (size < sizeof(PayloadHeaderRaw))
+				return false;
+			if (fwrite(record_prefix, 1, FOSSILIZE_BLOB_HASH_LENGTH, file) != FOSSILIZE_BLOB_HASH_LENGTH)
 				return false;
 			if (fwrite(blob, 1, size, file) != size)
 				return false;
@@ -1455,7 +1589,8 @@ struct StreamArchive : DatabaseInterface
 				header.crc = uint32_t(mz_crc32(MZ_CRC32_INIT, zlib_buffer, zsize));
 
 			convert_to_le(header_raw, header);
-			if (fwrite(&header_raw, 1, sizeof(header_raw), file) != sizeof(header_raw))
+			memcpy(record_prefix + FOSSILIZE_BLOB_HASH_LENGTH, &header_raw, sizeof(header_raw));
+			if (fwrite(record_prefix, 1, sizeof(record_prefix), file) != sizeof(record_prefix))
 				return false;
 
 			if (fwrite(zlib_buffer, 1, header.payload_size, file) != header.payload_size)
@@ -1470,8 +1605,9 @@ struct StreamArchive : DatabaseInterface
 			PayloadHeader header = { uint32_t(size), FOSSILIZE_COMPRESSION_NONE, crc, uint32_t(size) };
 			PayloadHeaderRaw raw = {};
 			convert_to_le(raw, header);
+			memcpy(record_prefix + FOSSILIZE_BLOB_HASH_LENGTH, &raw, sizeof(raw));
 
-			if (fwrite(&raw, 1, sizeof(raw), file) != sizeof(raw))
+			if (fwrite(record_prefix, 1, sizeof(record_prefix), file) != sizeof(record_prefix))
 				return false;
 
 			if (fwrite(blob, 1, size, file) != size)
@@ -1545,15 +1681,21 @@ struct StreamArchive : DatabaseInterface
 		if (entry.header.uncompressed_size != blob_size || entry.header.payload_size != blob_size)
 			return false;
 
+		size_t read_size = entry.header.payload_size;
+#ifndef _WIN32
+		(void)concurrent;
+		if (!pread_exact(fileno(file), blob, read_size, entry.offset))
+			return false;
+#else
 		{
 			ConditionalLockGuard holder(read_lock, concurrent);
 			if (fseek(file, entry.offset, SEEK_SET) < 0)
 				return false;
 
-			size_t read_size = entry.header.payload_size;
 			if (fread(blob, 1, read_size, file) != read_size)
 				return false;
 		}
+#endif
 
 		if (entry.header.crc != 0) // Verify checksum.
 		{
@@ -1574,16 +1716,16 @@ struct StreamArchive : DatabaseInterface
 			return false;
 
 		uint8_t *dst_zlib_buffer = nullptr;
-		std::unique_ptr<uint8_t[]> zlib_buffer_holder;
-
+		if (concurrent)
 		{
-			ConditionalLockGuard holder(read_lock, concurrent);
-			if (concurrent)
-			{
-				dst_zlib_buffer = new uint8_t[entry.header.payload_size];
-				zlib_buffer_holder.reset(dst_zlib_buffer);
-			}
-			else if (zlib_buffer_size < entry.header.payload_size)
+			static thread_local std::vector<uint8_t> tls_zlib_buffer;
+			if (tls_zlib_buffer.size() < entry.header.payload_size)
+				tls_zlib_buffer.resize(entry.header.payload_size);
+			dst_zlib_buffer = tls_zlib_buffer.data();
+		}
+		else
+		{
+			if (zlib_buffer_size < entry.header.payload_size)
 			{
 				auto *new_zlib_buffer = static_cast<uint8_t *>(realloc(zlib_buffer, entry.header.payload_size));
 				if (new_zlib_buffer)
@@ -1600,17 +1742,22 @@ struct StreamArchive : DatabaseInterface
 
 				if (!zlib_buffer)
 					return false;
-
-				dst_zlib_buffer = zlib_buffer;
 			}
-			else
-				dst_zlib_buffer = zlib_buffer;
+			dst_zlib_buffer = zlib_buffer;
+		}
 
+#ifndef _WIN32
+		if (!pread_exact(fileno(file), dst_zlib_buffer, entry.header.payload_size, entry.offset))
+			return false;
+#else
+		{
+			ConditionalLockGuard holder(read_lock, concurrent);
 			if (fseek(file, entry.offset, SEEK_SET) < 0)
 				return false;
 			if (fread(dst_zlib_buffer, 1, entry.header.payload_size, file) != entry.header.payload_size)
 				return false;
 		}
+#endif
 
 		if (entry.header.crc != 0) // Verify checksum.
 		{
@@ -1728,6 +1875,11 @@ struct StreamArchive : DatabaseInterface
 	std::mutex read_lock;
 
 protected:
+	virtual bool supports_mmap_prepare() const
+	{
+		return true;
+	}
+
 	virtual PayloadHeader get_converted_header(PayloadHeaderRaw header_raw)
 	{
 		PayloadHeader header;
@@ -1833,6 +1985,11 @@ struct DumbFileDatabase : StreamArchive
 	}
 
 protected:
+	bool supports_mmap_prepare() const override
+	{
+		return false;
+	}
+
 	PayloadHeader get_converted_header(PayloadHeaderRaw header_raw) override
 	{
 		PayloadHeader header;
