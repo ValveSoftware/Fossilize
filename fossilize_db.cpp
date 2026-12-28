@@ -41,9 +41,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <atomic>
+#include <vector>
+#include <string.h>
 #include <dirent.h>
 
 #include "fossilize_inttypes.h"
@@ -1092,6 +1095,8 @@ static inline uint64_t parse_hex_u64_16(const char *src)
 #ifndef _WIN32
 static inline bool pread_exact(int fd, void *dst, size_t size, uint64_t offset)
 {
+	if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
+		return false;
 	auto *out = static_cast<uint8_t *>(dst);
 	size_t remaining = size;
 	off_t off = static_cast<off_t>(offset);
@@ -1143,7 +1148,7 @@ static inline uint32_t crc32_fast(const uint8_t *data, size_t size)
 
 	uint32_t crc = 0xffffffffu;
 	size_t i = 0;
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32)
+#if (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)) || defined(_WIN32)
 	while (i + 8 <= size)
 	{
 		uint32_t lo, hi;
@@ -1291,8 +1296,8 @@ struct StreamArchive : DatabaseInterface
 
 			if (len != 0 && !shutdown_requested.load(std::memory_order_relaxed))
 			{
-				bool scanned_via_mmap = false;
 #ifndef _WIN32
+				bool scanned_via_mmap = false;
 				if (mode == DatabaseMode::ReadOnly && supports_mmap_prepare() && len >= MagicSize)
 				{
 					void *mapped = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fileno(file), 0);
@@ -1357,8 +1362,8 @@ struct StreamArchive : DatabaseInterface
 						munmap(mapped, len);
 					}
 				}
-#endif
 				if (!scanned_via_mmap)
+#endif
 				{
 					uint8_t magic[MagicSize];
 					if (fread(magic, 1, MagicSize, file) != MagicSize)

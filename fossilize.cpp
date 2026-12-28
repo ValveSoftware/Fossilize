@@ -42,11 +42,11 @@
 #include <time.h>
 
 #define RAPIDJSON_HAS_STDSTRING 1
-#if defined(__SSE4_2__)
+#if defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
 #define RAPIDJSON_SSE42
-#elif defined(__SSE2__)
+#elif defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #define RAPIDJSON_SSE2
-#elif defined(__ARM_NEON)
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
 #define RAPIDJSON_NEON
 #endif
 #include "rapidjson/document.h"

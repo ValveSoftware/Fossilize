@@ -21,6 +21,9 @@
  */
 
 #include "varint.hpp"
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 
 namespace Fossilize
 {
@@ -37,6 +40,20 @@ size_t compute_size_varint(const uint32_t *words, size_t word_count)
 	};
 	for (size_t i = 0; i < word_count; i++)
 		size += clz_to_len[__builtin_clz(words[i] | 1u)];
+#elif defined(_MSC_VER)
+	static const uint8_t bsr_to_len[32] = {
+		1, 1, 1, 1, 1, 1, 1,
+		2, 2, 2, 2, 2, 2, 2,
+		3, 3, 3, 3, 3, 3, 3,
+		4, 4, 4, 4, 4, 4, 4,
+		5, 5, 5, 5
+	};
+	for (size_t i = 0; i < word_count; i++)
+	{
+		unsigned long idx = 0;
+		_BitScanReverse(&idx, words[i] | 1u);
+		size += bsr_to_len[idx];
+	}
 #else
 	for (size_t i = 0; i < word_count; i++)
 	{
