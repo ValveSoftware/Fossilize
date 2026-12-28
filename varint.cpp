@@ -27,6 +27,17 @@ namespace Fossilize
 size_t compute_size_varint(const uint32_t *words, size_t word_count)
 {
 	size_t size = 0;
+#if defined(__GNUC__) || defined(__clang__)
+	static const uint8_t clz_to_len[32] = {
+		5, 5, 5, 5,
+		4, 4, 4, 4, 4, 4, 4,
+		3, 3, 3, 3, 3, 3, 3,
+		2, 2, 2, 2, 2, 2, 2,
+		1, 1, 1, 1, 1, 1, 1
+	};
+	for (size_t i = 0; i < word_count; i++)
+		size += clz_to_len[__builtin_clz(words[i] | 1u)];
+#else
 	for (size_t i = 0; i < word_count; i++)
 	{
 		uint32_t w = words[i];
@@ -41,6 +52,7 @@ size_t compute_size_varint(const uint32_t *words, size_t word_count)
 		else
 			size += 5;
 	}
+#endif
 	return size;
 }
 

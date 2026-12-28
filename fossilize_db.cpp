@@ -1114,6 +1114,58 @@ static inline bool pread_exact(int fd, void *dst, size_t size, uint64_t offset)
 }
 #endif
 
+static inline uint32_t crc32_fast(const uint8_t *data, size_t size)
+{
+	struct Crc32Tables
+	{
+		uint32_t t[8][256];
+		Crc32Tables()
+		{
+			for (uint32_t i = 0; i < 256; i++)
+			{
+				uint32_t c = i;
+				for (int j = 0; j < 8; j++)
+					c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+				t[0][i] = c;
+			}
+			for (uint32_t i = 0; i < 256; i++)
+			{
+				uint32_t c = t[0][i];
+				for (int k = 1; k < 8; k++)
+				{
+					c = t[0][c & 0xffu] ^ (c >> 8);
+					t[k][i] = c;
+				}
+			}
+		}
+	};
+	static const Crc32Tables tables;
+
+	uint32_t crc = 0xffffffffu;
+	size_t i = 0;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) || defined(_WIN32)
+	while (i + 8 <= size)
+	{
+		uint32_t lo, hi;
+		memcpy(&lo, data + i, 4);
+		memcpy(&hi, data + i + 4, 4);
+		crc ^= lo;
+		crc = tables.t[7][crc & 0xffu] ^
+		      tables.t[6][(crc >> 8) & 0xffu] ^
+		      tables.t[5][(crc >> 16) & 0xffu] ^
+		      tables.t[4][crc >> 24] ^
+		      tables.t[3][hi & 0xffu] ^
+		      tables.t[2][(hi >> 8) & 0xffu] ^
+		      tables.t[1][(hi >> 16) & 0xffu] ^
+		      tables.t[0][hi >> 24];
+		i += 8;
+	}
+#endif
+	while (i < size)
+		crc = tables.t[0][(crc ^ data[i++]) & 0xffu] ^ (crc >> 8);
+	return ~crc;
+}
+
 struct StreamArchive : DatabaseInterface
 {
 	enum { MagicSize = sizeof(stream_reference_magic_and_version) };
@@ -1137,6 +1189,7 @@ struct StreamArchive : DatabaseInterface
 
 	~StreamArchive()
 	{
+		free(deflator);
 		free(zlib_buffer);
 		if (file)
 			fclose(file);
@@ -1574,19 +1627,47 @@ struct StreamArchive : DatabaseInterface
 			if (!zlib_buffer)
 				return false;
 
+			if (!deflator)
+			{
+				deflator = static_cast<tdefl_compressor *>(malloc(sizeof(tdefl_compressor)));
+				if (!deflator)
+					return false;
+			}
+
+			int level = (flags & PAYLOAD_WRITE_BEST_COMPRESSION_BIT) != 0 ? MZ_BEST_COMPRESSION : MZ_BEST_SPEED;
+			mz_uint comp_flags = TDEFL_COMPUTE_ADLER32 |
+			                     tdefl_create_comp_flags_from_zip_params(level, MZ_DEFAULT_WINDOW_BITS, MZ_DEFAULT_STRATEGY);
+			if (tdefl_init(deflator, nullptr, nullptr, comp_flags) != TDEFL_STATUS_OKAY)
+				return false;
+
+			const auto *src_ptr = static_cast<const uint8_t *>(blob);
+			size_t src_rem = size;
+			uint8_t *dst_ptr = zlib_buffer;
+			size_t dst_rem = zlib_buffer_size;
+			tdefl_status defl_status = TDEFL_STATUS_OKAY;
+			for (;;)
+			{
+				size_t in_bytes = src_rem;
+				size_t out_bytes = dst_rem;
+				defl_status = tdefl_compress(deflator, src_ptr, &in_bytes, dst_ptr, &out_bytes, TDEFL_FINISH);
+				src_ptr += in_bytes;
+				src_rem -= in_bytes;
+				dst_ptr += out_bytes;
+				dst_rem -= out_bytes;
+				if (defl_status == TDEFL_STATUS_DONE)
+					break;
+				if (defl_status < 0 || dst_rem == 0)
+					return false;
+			}
+
+			size_t zsize = zlib_buffer_size - dst_rem;
 			PayloadHeader header = {};
 			PayloadHeaderRaw header_raw = {};
 			header.uncompressed_size = uint32_t(size);
 			header.format = FOSSILIZE_COMPRESSION_DEFLATE;
-
-			mz_ulong zsize = zlib_buffer_size;
-			if (mz_compress2(zlib_buffer, &zsize, static_cast<const unsigned char *>(blob), size,
-			                 (flags & PAYLOAD_WRITE_BEST_COMPRESSION_BIT) != 0 ? MZ_BEST_COMPRESSION : MZ_BEST_SPEED) != MZ_OK)
-				return false;
-
 			header.payload_size = uint32_t(zsize);
 			if ((flags & PAYLOAD_WRITE_COMPUTE_CHECKSUM_BIT) != 0)
-				header.crc = uint32_t(mz_crc32(MZ_CRC32_INIT, zlib_buffer, zsize));
+				header.crc = crc32_fast(zlib_buffer, zsize);
 
 			convert_to_le(header_raw, header);
 			memcpy(record_prefix + FOSSILIZE_BLOB_HASH_LENGTH, &header_raw, sizeof(header_raw));
@@ -1600,7 +1681,7 @@ struct StreamArchive : DatabaseInterface
 		{
 			uint32_t crc = 0;
 			if ((flags & PAYLOAD_WRITE_COMPUTE_CHECKSUM_BIT) != 0)
-				crc = uint32_t(mz_crc32(MZ_CRC32_INIT, static_cast<const unsigned char *>(blob), size));
+				crc = crc32_fast(static_cast<const uint8_t *>(blob), size);
 
 			PayloadHeader header = { uint32_t(size), FOSSILIZE_COMPRESSION_NONE, crc, uint32_t(size) };
 			PayloadHeaderRaw raw = {};
@@ -1699,7 +1780,7 @@ struct StreamArchive : DatabaseInterface
 
 		if (entry.header.crc != 0) // Verify checksum.
 		{
-			auto disk_crc = uint32_t(mz_crc32(MZ_CRC32_INIT, static_cast<unsigned char *>(blob), blob_size));
+			auto disk_crc = crc32_fast(static_cast<const uint8_t *>(blob), blob_size);
 			if (disk_crc != entry.header.crc)
 			{
 				LOGE_LEVEL("CRC mismatch!\n");
@@ -1761,7 +1842,7 @@ struct StreamArchive : DatabaseInterface
 
 		if (entry.header.crc != 0) // Verify checksum.
 		{
-			auto disk_crc = uint32_t(mz_crc32(MZ_CRC32_INIT, dst_zlib_buffer, entry.header.payload_size));
+			auto disk_crc = crc32_fast(dst_zlib_buffer, entry.header.payload_size);
 			if (disk_crc != entry.header.crc)
 			{
 				LOGE_LEVEL("CRC mismatch!\n");
@@ -1769,10 +1850,15 @@ struct StreamArchive : DatabaseInterface
 			}
 		}
 
-		mz_ulong zsize = blob_size;
-		if (mz_uncompress(static_cast<unsigned char *>(blob), &zsize, dst_zlib_buffer, entry.header.payload_size) != MZ_OK)
-			return false;
-		if (zsize != blob_size)
+		static thread_local tinfl_decompressor tls_decomp;
+		tinfl_init(&tls_decomp);
+		size_t in_bytes = entry.header.payload_size;
+		size_t out_bytes = blob_size;
+		auto *out_ptr = static_cast<mz_uint8 *>(blob);
+		tinfl_status status = tinfl_decompress(
+				&tls_decomp, dst_zlib_buffer, &in_bytes, out_ptr, out_ptr, &out_bytes,
+				TINFL_FLAG_PARSE_ZLIB_HEADER | TINFL_FLAG_COMPUTE_ADLER32 | TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+		if (status != TINFL_STATUS_DONE || out_bytes != blob_size)
 			return false;
 
 		return true;
@@ -1871,6 +1957,7 @@ struct StreamArchive : DatabaseInterface
 	DatabaseMode mode;
 	uint8_t *zlib_buffer = nullptr;
 	size_t zlib_buffer_size = 0;
+	tdefl_compressor *deflator = nullptr;
 	bool alive = false;
 	std::mutex read_lock;
 
