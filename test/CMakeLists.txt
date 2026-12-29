@@ -30,6 +30,12 @@ if (FOSSILIZE_CLI)
     target_link_libraries(feature-filter-test cli-utils)
     set_target_properties(feature-filter-test PROPERTIES LINK_FLAGS "${FOSSILIZE_LINK_FLAGS}")
     add_test(NAME feature-filter-test COMMAND feature-filter-test)
+
+    add_executable(runtime-verification-test runtime_verification_test.cpp)
+    target_link_libraries(runtime-verification-test cli-utils fossilize)
+    target_include_directories(runtime-verification-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../cli/SPIRV-Headers/include/spirv/unified1)
+    set_target_properties(runtime-verification-test PROPERTIES LINK_FLAGS "${FOSSILIZE_LINK_FLAGS}")
+    add_test(NAME runtime-verification-test COMMAND runtime-verification-test)
 endif()
 
 option(FOSSILIZE_TEST_RUNTIME_LAYER "Tests runtime layer" OFF)
