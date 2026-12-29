@@ -42,6 +42,13 @@
 #include <time.h>
 
 #define RAPIDJSON_HAS_STDSTRING 1
+#if defined(__SSE4_2__) || (defined(_MSC_VER) && defined(__AVX__))
+#define RAPIDJSON_SSE42
+#elif defined(__SSE2__) || defined(_M_X64) || defined(_M_AMD64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define RAPIDJSON_SSE2
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+#define RAPIDJSON_NEON
+#endif
 #include "rapidjson/document.h"
 #include "rapidjson/prettywriter.h"
 #include "rapidjson/writer.h"
@@ -105,9 +112,17 @@ struct HashedInfo
 
 static Value uint64_string(uint64_t value, Allocator &alloc)
 {
-	char str[17]; // 16 digits + null
-	sprintf(str, "%016" PRIx64, value);
-	return Value(str, alloc);
+	static const char hex_digits[16] = {
+		'0', '1', '2', '3', '4', '5', '6', '7',
+		'8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+	};
+	char str[16];
+	for (int i = 15; i >= 0; i--)
+	{
+		str[i] = hex_digits[value & 0xfu];
+		value >>= 4;
+	}
+	return Value(str, 16, alloc);
 }
 
 struct GlobalStateInfo
@@ -254,6 +269,9 @@ struct StateReplayer::Impl
 {
 	bool parse(StateCreatorInterface &iface, DatabaseInterface *resolver, const void *buffer, size_t size) FOSSILIZE_WARN_UNUSED;
 	ScratchAllocator allocator;
+	Document parse_doc;
+	std::vector<char> parse_buffer;
+	bool parse_doc_in_use = false;
 
 	std::unordered_map<Hash, VkSampler> replayed_samplers;
 	std::unordered_map<Hash, VkDescriptorSetLayout> replayed_descriptor_set_layouts;
@@ -421,6 +439,8 @@ struct StateRecorder::Impl
 	ScratchAllocator allocator;
 	ScratchAllocator temp_allocator;
 	ScratchAllocator ycbcr_temp_allocator;
+	mutable Document serialize_doc;
+	mutable StringBuffer serialize_string_buffer;
 	DatabaseInterface *database_iface = nullptr;
 	DatabaseInterface *module_identifier_database_iface = nullptr;
 	DatabaseInterface *pipeline_use_database_iface = nullptr;
@@ -2936,41 +2956,37 @@ static uint8_t *decode_base64(ScratchAllocator &allocator, const char *data, siz
 	auto *buf = static_cast<uint8_t *>(allocator.allocate_raw(length, 16));
 	auto *ptr = buf;
 
-	const auto base64_index = [](char c) -> uint32_t {
-		if (c >= 'A' && c <= 'Z')
-			return uint32_t(c - 'A');
-		else if (c >= 'a' && c <= 'z')
-			return uint32_t(c - 'a') + 26;
-		else if (c >= '0' && c <= '9')
-			return uint32_t(c - '0') + 52;
-		else if (c == '+')
-			return 62;
-		else if (c == '/')
-			return 63;
-		else
-			return 0;
+	static const uint8_t b64_lut[256] = {
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,62,0,0,0,63, 52,53,54,55,56,57,58,59,60,61,0,0,0,0,0,0,
+		0,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14, 15,16,17,18,19,20,21,22,23,24,25,0,0,0,0,0,
+		0,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48,49,50,51,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+		0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
 	};
 
 	for (uint64_t i = 0; i < length; )
 	{
-		char c0 = *data++;
+		uint8_t c0 = static_cast<uint8_t>(*data++);
 		if (c0 == '\0')
 			break;
-		char c1 = *data++;
+		uint8_t c1 = static_cast<uint8_t>(*data++);
 		if (c1 == '\0')
 			break;
-		char c2 = *data++;
+		uint8_t c2 = static_cast<uint8_t>(*data++);
 		if (c2 == '\0')
 			break;
-		char c3 = *data++;
+		uint8_t c3 = static_cast<uint8_t>(*data++);
 		if (c3 == '\0')
 			break;
 
 		uint32_t values =
-				(base64_index(c0) << 18) |
-				(base64_index(c1) << 12) |
-				(base64_index(c2) << 6) |
-				(base64_index(c3) << 0);
+				(uint32_t(b64_lut[c0]) << 18) |
+				(uint32_t(b64_lut[c1]) << 12) |
+				(uint32_t(b64_lut[c2]) << 6) |
+				(uint32_t(b64_lut[c3]) << 0);
 
 		unsigned outbytes = 3;
 		if (c2 == '=' && c3 == '=')
@@ -2999,7 +3015,33 @@ static uint8_t *decode_base64(ScratchAllocator &allocator, const char *data, siz
 
 static uint64_t string_to_uint64(const char* str)
 {
-	return strtoull(str, nullptr, 16);
+	static const int8_t hex_lut[256] = {
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,-1,-1,-1,-1,-1,-1,
+		-1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,10,11,12,13,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+		-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+	};
+	uint64_t v = 0;
+	for (;;)
+	{
+		int8_t d = hex_lut[static_cast<uint8_t>(*str++)];
+		if (d < 0)
+			break;
+		v = (v << 4) | static_cast<uint64_t>(d);
+	}
+	return v;
 }
 
 const char *StateReplayer::Impl::duplicate_string(const char *str, size_t len)
@@ -3176,11 +3218,13 @@ bool StateReplayer::Impl::parse_shader_modules(StateCreatorInterface &iface, con
 		info.flags = obj["flags"].GetUint();
 		info.codeSize = obj["codeSize"].GetUint64();
 
-		if (obj.HasMember("varintOffset") && obj.HasMember("varintSize"))
+		auto varint_off_itr = obj.FindMember("varintOffset");
+		auto varint_sz_itr = obj.FindMember("varintSize");
+		if (varint_off_itr != obj.MemberEnd() && varint_sz_itr != obj.MemberEnd())
 		{
 			uint32_t *decoded = static_cast<uint32_t *>(allocator.allocate_raw(info.codeSize, 64));
-			auto offset = obj["varintOffset"].GetUint64();
-			auto size = obj["varintSize"].GetUint64();
+			auto offset = varint_off_itr->value.GetUint64();
+			auto size = varint_sz_itr->value.GetUint64();
 			if (offset + size > varint_size)
 			{
 				LOGE_LEVEL("Binary varint buffer overflows payload.\n");
@@ -3944,22 +3988,25 @@ bool StateReplayer::Impl::parse_vertex_input_state(const Value &vi, const VkPipe
 	state->sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 	state->flags = vi["flags"].GetUint();
 
-	if (vi.HasMember("attributes"))
+	auto attr_itr = vi.FindMember("attributes");
+	if (attr_itr != vi.MemberEnd())
 	{
-		state->vertexAttributeDescriptionCount = vi["attributes"].Size();
-		if (!parse_vertex_attributes(vi["attributes"], &state->pVertexAttributeDescriptions))
+		state->vertexAttributeDescriptionCount = attr_itr->value.Size();
+		if (!parse_vertex_attributes(attr_itr->value, &state->pVertexAttributeDescriptions))
 			return false;
 	}
 
-	if (vi.HasMember("bindings"))
+	auto bind_itr = vi.FindMember("bindings");
+	if (bind_itr != vi.MemberEnd())
 	{
-		state->vertexBindingDescriptionCount = vi["bindings"].Size();
-		if (!parse_vertex_bindings(vi["bindings"], &state->pVertexBindingDescriptions))
+		state->vertexBindingDescriptionCount = bind_itr->value.Size();
+		if (!parse_vertex_bindings(bind_itr->value, &state->pVertexBindingDescriptions))
 			return false;
 	}
 
-	if (vi.HasMember("pNext"))
-		if (!parse_pnext_chain(vi["pNext"], &state->pNext))
+	auto pnext_itr = vi.FindMember("pNext");
+	if (pnext_itr != vi.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -3979,23 +4026,26 @@ bool StateReplayer::Impl::parse_depth_stencil_state(const Value &ds, const VkPip
 	state->minDepthBounds = ds["minDepthBounds"].GetFloat();
 	state->maxDepthBounds = ds["maxDepthBounds"].GetFloat();
 	state->stencilTestEnable = ds["stencilTestEnable"].GetUint();
-	state->front.compareMask = ds["front"]["compareMask"].GetUint();
-	state->front.compareOp = static_cast<VkCompareOp>(ds["front"]["compareOp"].GetUint());
-	state->front.depthFailOp = static_cast<VkStencilOp>(ds["front"]["depthFailOp"].GetUint());
-	state->front.passOp = static_cast<VkStencilOp>(ds["front"]["passOp"].GetUint());
-	state->front.failOp = static_cast<VkStencilOp>(ds["front"]["failOp"].GetUint());
-	state->front.reference = ds["front"]["reference"].GetUint();
-	state->front.writeMask = ds["front"]["writeMask"].GetUint();
-	state->back.compareMask = ds["back"]["compareMask"].GetUint();
-	state->back.compareOp = static_cast<VkCompareOp>(ds["back"]["compareOp"].GetUint());
-	state->back.depthFailOp = static_cast<VkStencilOp>(ds["back"]["depthFailOp"].GetUint());
-	state->back.passOp = static_cast<VkStencilOp>(ds["back"]["passOp"].GetUint());
-	state->back.failOp = static_cast<VkStencilOp>(ds["back"]["failOp"].GetUint());
-	state->back.reference = ds["back"]["reference"].GetUint();
-	state->back.writeMask = ds["back"]["writeMask"].GetUint();
+	const auto &front = ds["front"];
+	state->front.compareMask = front["compareMask"].GetUint();
+	state->front.compareOp = static_cast<VkCompareOp>(front["compareOp"].GetUint());
+	state->front.depthFailOp = static_cast<VkStencilOp>(front["depthFailOp"].GetUint());
+	state->front.passOp = static_cast<VkStencilOp>(front["passOp"].GetUint());
+	state->front.failOp = static_cast<VkStencilOp>(front["failOp"].GetUint());
+	state->front.reference = front["reference"].GetUint();
+	state->front.writeMask = front["writeMask"].GetUint();
+	const auto &back = ds["back"];
+	state->back.compareMask = back["compareMask"].GetUint();
+	state->back.compareOp = static_cast<VkCompareOp>(back["compareOp"].GetUint());
+	state->back.depthFailOp = static_cast<VkStencilOp>(back["depthFailOp"].GetUint());
+	state->back.passOp = static_cast<VkStencilOp>(back["passOp"].GetUint());
+	state->back.failOp = static_cast<VkStencilOp>(back["failOp"].GetUint());
+	state->back.reference = back["reference"].GetUint();
+	state->back.writeMask = back["writeMask"].GetUint();
 
-	if (ds.HasMember("pNext"))
-		if (!parse_pnext_chain(ds["pNext"], &state->pNext))
+	auto pnext_itr = ds.FindMember("pNext");
+	if (pnext_itr != ds.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4019,8 +4069,9 @@ bool StateReplayer::Impl::parse_rasterization_state(const Value &rs, const VkPip
 	state->polygonMode = static_cast<VkPolygonMode>(rs["polygonMode"].GetUint());
 	state->frontFace = static_cast<VkFrontFace>(rs["frontFace"].GetUint());
 
-	if (rs.HasMember("pNext"))
-		if (!parse_pnext_chain(rs["pNext"], &state->pNext))
+	auto pnext_itr = rs.FindMember("pNext");
+	if (pnext_itr != rs.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4034,8 +4085,9 @@ bool StateReplayer::Impl::parse_tessellation_state(const Value &tess, const VkPi
 	state->flags = tess["flags"].GetUint();
 	state->patchControlPoints = tess["patchControlPoints"].GetUint();
 
-	if (tess.HasMember("pNext"))
-		if (!parse_pnext_chain(tess["pNext"], &state->pNext))
+	auto pnext_itr = tess.FindMember("pNext");
+	if (pnext_itr != tess.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4050,8 +4102,9 @@ bool StateReplayer::Impl::parse_input_assembly_state(const Value &ia, const VkPi
 	state->primitiveRestartEnable = ia["primitiveRestartEnable"].GetUint();
 	state->topology = static_cast<VkPrimitiveTopology>(ia["topology"].GetUint());
 
-	if (ia.HasMember("pNext"))
-		if (!parse_pnext_chain(ia["pNext"], &state->pNext))
+	auto pnext_itr = ia.FindMember("pNext");
+	if (pnext_itr != ia.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4088,18 +4141,21 @@ bool StateReplayer::Impl::parse_color_blend_state(const Value &blend, const VkPi
 
 	state->logicOp = static_cast<VkLogicOp>(blend["logicOp"].GetUint());
 	state->logicOpEnable = blend["logicOpEnable"].GetUint();
+	const auto &blend_constants = blend["blendConstants"];
 	for (unsigned i = 0; i < 4; i++)
-		state->blendConstants[i] = blend["blendConstants"][i].GetFloat();
+		state->blendConstants[i] = blend_constants[i].GetFloat();
 
-	if (blend.HasMember("attachments"))
+	auto att_itr = blend.FindMember("attachments");
+	if (att_itr != blend.MemberEnd())
 	{
-		state->attachmentCount = blend["attachments"].Size();
-		if (!parse_blend_attachments(blend["attachments"], &state->pAttachments))
+		state->attachmentCount = att_itr->value.Size();
+		if (!parse_blend_attachments(att_itr->value, &state->pAttachments))
 			return false;
 	}
 
-	if (blend.HasMember("pNext"))
-		if (!parse_pnext_chain(blend["pNext"], &state->pNext))
+	auto pnext_itr = blend.FindMember("pNext");
+	if (pnext_itr != blend.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4117,15 +4173,17 @@ bool StateReplayer::Impl::parse_multisample_state(const Value &ms, const VkPipel
 	state->alphaToOneEnable = ms["alphaToOneEnable"].GetUint();
 	state->minSampleShading = ms["minSampleShading"].GetFloat();
 
-	if (ms.HasMember("sampleMask"))
-		if (!parse_uints(ms["sampleMask"], &state->pSampleMask))
+	auto sm_itr = ms.FindMember("sampleMask");
+	if (sm_itr != ms.MemberEnd())
+		if (!parse_uints(sm_itr->value, &state->pSampleMask))
 			return false;
 
 	state->sampleShadingEnable = ms["sampleShadingEnable"].GetUint();
 	state->rasterizationSamples = static_cast<VkSampleCountFlagBits>(ms["rasterizationSamples"].GetUint());
 
-	if (ms.HasMember("pNext"))
-		if (!parse_pnext_chain(ms["pNext"], &state->pNext))
+	auto pnext_itr = ms.FindMember("pNext");
+	if (pnext_itr != ms.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4139,11 +4197,12 @@ bool StateReplayer::Impl::parse_dynamic_state(const Value &dyn, const VkPipeline
 	state->sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
 	state->flags = dyn["flags"].GetUint();
 
-	if (dyn.HasMember("dynamicState"))
+	auto dyn_itr = dyn.FindMember("dynamicState");
+	if (dyn_itr != dyn.MemberEnd())
 	{
-		state->dynamicStateCount = dyn["dynamicState"].Size();
+		state->dynamicStateCount = dyn_itr->value.Size();
 		static_assert(sizeof(VkDynamicState) == sizeof(uint32_t), "Enum size is not 32-bit.");
-		if (!parse_uints(dyn["dynamicState"], reinterpret_cast<const uint32_t **>(&state->pDynamicStates)))
+		if (!parse_uints(dyn_itr->value, reinterpret_cast<const uint32_t **>(&state->pDynamicStates)))
 			return false;
 	}
 
@@ -4167,8 +4226,9 @@ bool StateReplayer::Impl::parse_raytracing_groups(const Value &groups,
 		state->generalShader = group["generalShader"].GetUint();
 		state->type = static_cast<VkRayTracingShaderGroupTypeKHR>(group["type"].GetUint());
 
-		if (group.HasMember("pNext"))
-			if (!parse_pnext_chain(group["pNext"], &state->pNext))
+		auto pnext_itr = group.FindMember("pNext");
+		if (pnext_itr != group.MemberEnd())
+			if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 				return false;
 	}
 
@@ -4184,8 +4244,9 @@ bool StateReplayer::Impl::parse_library_interface(const Value &lib,
 	state->maxPipelineRayPayloadSize = lib["maxPipelineRayPayloadSize"].GetUint();
 	state->maxPipelineRayHitAttributeSize = lib["maxPipelineRayHitAttributeSize"].GetUint();
 
-	if (lib.HasMember("pNext"))
-		if (!parse_pnext_chain(lib["pNext"], &state->pNext))
+	auto pnext_itr = lib.FindMember("pNext");
+	if (pnext_itr != lib.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4238,17 +4299,20 @@ bool StateReplayer::Impl::parse_viewport_state(const Value &vp, const VkPipeline
 	state->flags = vp["flags"].GetUint();
 
 	state->scissorCount = vp["scissorCount"].GetUint();
-	if (vp.HasMember("scissors"))
-		if (!parse_scissors(vp["scissors"], &state->pScissors))
+	auto sci_itr = vp.FindMember("scissors");
+	if (sci_itr != vp.MemberEnd())
+		if (!parse_scissors(sci_itr->value, &state->pScissors))
 			return false;
 
 	state->viewportCount = vp["viewportCount"].GetUint();
-	if (vp.HasMember("viewports"))
-		if (!parse_viewports(vp["viewports"], &state->pViewports))
+	auto vp_itr = vp.FindMember("viewports");
+	if (vp_itr != vp.MemberEnd())
+		if (!parse_viewports(vp_itr->value, &state->pViewports))
 			return false;
 
-	if (vp.HasMember("pNext"))
-		if (!parse_pnext_chain(vp["pNext"], &state->pNext))
+	auto pnext_itr = vp.FindMember("pNext");
+	if (pnext_itr != vp.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 			return false;
 
 	*out_info = state;
@@ -4267,13 +4331,16 @@ bool StateReplayer::Impl::parse_stages(StateCreatorInterface &iface, DatabaseInt
 		state->sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 		state->flags = obj["flags"].GetUint();
 		state->stage = static_cast<VkShaderStageFlagBits>(obj["stage"].GetUint());
-		state->pName = duplicate_string(obj["name"].GetString(), obj["name"].GetStringLength());
-		if (obj.HasMember("specializationInfo"))
-			if (!parse_specialization_info(obj["specializationInfo"], &state->pSpecializationInfo))
+		const auto &name_val = obj["name"];
+		state->pName = duplicate_string(name_val.GetString(), name_val.GetStringLength());
+		auto spec_itr = obj.FindMember("specializationInfo");
+		if (spec_itr != obj.MemberEnd())
+			if (!parse_specialization_info(spec_itr->value, &state->pSpecializationInfo))
 				return false;
 
-		if (obj.HasMember("pNext"))
-			if (!parse_pnext_chain(obj["pNext"], &state->pNext))
+		auto pnext_itr = obj.FindMember("pNext");
+		if (pnext_itr != obj.MemberEnd())
+			if (!parse_pnext_chain(pnext_itr->value, &state->pNext))
 				return false;
 
 		auto module = string_to_uint64(obj["module"].GetString());
@@ -4454,35 +4521,39 @@ bool StateReplayer::Impl::parse_raytracing_pipeline(StateCreatorInterface &iface
 	// For older captures, we might have captured these flags.
 	info.flags = normalize_pipeline_creation_flags(info.flags);
 
-	if (obj.HasMember("stages"))
+	auto stages_itr = obj.FindMember("stages");
+	if (stages_itr != obj.MemberEnd())
 	{
-		info.stageCount = obj["stages"].Size();
-		if (!parse_stages(iface, resolver, obj["stages"], &info.pStages))
+		info.stageCount = stages_itr->value.Size();
+		if (!parse_stages(iface, resolver, stages_itr->value, &info.pStages))
 			return false;
 	}
 
-	if (obj.HasMember("groups"))
+	auto groups_itr = obj.FindMember("groups");
+	if (groups_itr != obj.MemberEnd())
 	{
-		info.groupCount = obj["groups"].Size();
-		if (!parse_raytracing_groups(obj["groups"], &info.pGroups))
+		info.groupCount = groups_itr->value.Size();
+		if (!parse_raytracing_groups(groups_itr->value, &info.pGroups))
 			return false;
 	}
 
-	if (obj.HasMember("libraryInterface"))
-		if (!parse_library_interface(obj["libraryInterface"], &info.pLibraryInterface))
+	auto lib_iface_itr = obj.FindMember("libraryInterface");
+	if (lib_iface_itr != obj.MemberEnd())
+		if (!parse_library_interface(lib_iface_itr->value, &info.pLibraryInterface))
 			return false;
 
-	if (obj.HasMember("libraryInfo"))
+	auto lib_info_itr = obj.FindMember("libraryInfo");
+	if (lib_info_itr != obj.MemberEnd())
 	{
-		auto &lib_info = obj["libraryInfo"];
 		VkPipelineLibraryCreateInfoKHR *library_info = nullptr;
-		if (!parse_pipeline_library(iface, resolver, pipelines, lib_info, RESOURCE_RAYTRACING_PIPELINE, &library_info))
+		if (!parse_pipeline_library(iface, resolver, pipelines, lib_info_itr->value, RESOURCE_RAYTRACING_PIPELINE, &library_info))
 			return false;
 		info.pLibraryInfo = library_info;
 	}
 
-	if (obj.HasMember("dynamicState"))
-		if (!parse_dynamic_state(obj["dynamicState"], &info.pDynamicState))
+	auto dyn_itr = obj.FindMember("dynamicState");
+	if (dyn_itr != obj.MemberEnd())
+		if (!parse_dynamic_state(dyn_itr->value, &info.pDynamicState))
 			return false;
 
 	if (!parse_derived_pipeline_handle(iface, resolver, obj["basePipelineHandle"], pipelines,
@@ -4492,8 +4563,9 @@ bool StateReplayer::Impl::parse_raytracing_pipeline(StateCreatorInterface &iface
 	if (!parse_pipeline_layout_handle(obj["layout"], &info.layout))
 		return false;
 
-	if (obj.HasMember("pNext"))
-		if (!parse_pnext_chain(obj["pNext"], &info.pNext))
+	auto pnext_itr = obj.FindMember("pNext");
+	if (pnext_itr != obj.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &info.pNext))
 			return false;
 
 	if (!iface.enqueue_create_raytracing_pipeline(hash, &info, &replayed_raytracing_pipelines[hash]))
@@ -4545,51 +4617,62 @@ bool StateReplayer::Impl::parse_graphics_pipeline(StateCreatorInterface &iface, 
 
 	info.subpass = obj["subpass"].GetUint();
 
-	if (obj.HasMember("stages"))
+	auto stages_itr = obj.FindMember("stages");
+	if (stages_itr != obj.MemberEnd())
 	{
-		info.stageCount = obj["stages"].Size();
-		if (!parse_stages(iface, resolver, obj["stages"], &info.pStages))
+		info.stageCount = stages_itr->value.Size();
+		if (!parse_stages(iface, resolver, stages_itr->value, &info.pStages))
 			return false;
 	}
 
-	if (obj.HasMember("rasterizationState"))
-		if (!parse_rasterization_state(obj["rasterizationState"], &info.pRasterizationState))
+	auto rs_itr = obj.FindMember("rasterizationState");
+	if (rs_itr != obj.MemberEnd())
+		if (!parse_rasterization_state(rs_itr->value, &info.pRasterizationState))
 			return false;
 
-	if (obj.HasMember("tessellationState"))
-		if (!parse_tessellation_state(obj["tessellationState"], &info.pTessellationState))
+	auto tess_itr = obj.FindMember("tessellationState");
+	if (tess_itr != obj.MemberEnd())
+		if (!parse_tessellation_state(tess_itr->value, &info.pTessellationState))
 			return false;
 
-	if (obj.HasMember("colorBlendState"))
-		if (!parse_color_blend_state(obj["colorBlendState"], &info.pColorBlendState))
+	auto cb_itr = obj.FindMember("colorBlendState");
+	if (cb_itr != obj.MemberEnd())
+		if (!parse_color_blend_state(cb_itr->value, &info.pColorBlendState))
 			return false;
 
-	if (obj.HasMember("depthStencilState"))
-		if (!parse_depth_stencil_state(obj["depthStencilState"], &info.pDepthStencilState))
+	auto ds_itr = obj.FindMember("depthStencilState");
+	if (ds_itr != obj.MemberEnd())
+		if (!parse_depth_stencil_state(ds_itr->value, &info.pDepthStencilState))
 			return false;
 
-	if (obj.HasMember("dynamicState"))
-		if (!parse_dynamic_state(obj["dynamicState"], &info.pDynamicState))
+	auto dyn_itr = obj.FindMember("dynamicState");
+	if (dyn_itr != obj.MemberEnd())
+		if (!parse_dynamic_state(dyn_itr->value, &info.pDynamicState))
 			return false;
 
-	if (obj.HasMember("viewportState"))
-		if (!parse_viewport_state(obj["viewportState"], &info.pViewportState))
+	auto vp_itr = obj.FindMember("viewportState");
+	if (vp_itr != obj.MemberEnd())
+		if (!parse_viewport_state(vp_itr->value, &info.pViewportState))
 			return false;
 
-	if (obj.HasMember("multisampleState"))
-		 if (!parse_multisample_state(obj["multisampleState"], &info.pMultisampleState))
-		 	return false;
-
-	if (obj.HasMember("inputAssemblyState"))
-		if (!parse_input_assembly_state(obj["inputAssemblyState"], &info.pInputAssemblyState))
+	auto ms_itr = obj.FindMember("multisampleState");
+	if (ms_itr != obj.MemberEnd())
+		if (!parse_multisample_state(ms_itr->value, &info.pMultisampleState))
 			return false;
 
-	if (obj.HasMember("vertexInputState"))
-		if (!parse_vertex_input_state(obj["vertexInputState"], &info.pVertexInputState))
+	auto ia_itr = obj.FindMember("inputAssemblyState");
+	if (ia_itr != obj.MemberEnd())
+		if (!parse_input_assembly_state(ia_itr->value, &info.pInputAssemblyState))
 			return false;
 
-	if (obj.HasMember("pNext"))
-		if (!parse_pnext_chain(obj["pNext"], &info.pNext, &iface, resolver, &pipelines))
+	auto vi_itr = obj.FindMember("vertexInputState");
+	if (vi_itr != obj.MemberEnd())
+		if (!parse_vertex_input_state(vi_itr->value, &info.pVertexInputState))
+			return false;
+
+	auto pnext_itr = obj.FindMember("pNext");
+	if (pnext_itr != obj.MemberEnd())
+		if (!parse_pnext_chain(pnext_itr->value, &info.pNext, &iface, resolver, &pipelines))
 			return false;
 
 	if (!iface.enqueue_create_graphics_pipeline(hash, &info, &replayed_graphics_pipelines[hash]))
@@ -6344,7 +6427,8 @@ bool StateReplayer::Impl::parse(StateCreatorInterface &iface, DatabaseInterface 
 	// All data after a string terminating '\0' is considered binary payload
 	// which can be read for various purposes (SPIR-V varint for example).
 	const uint8_t *buffer = static_cast<const uint8_t *>(buffer_);
-	auto itr = find(buffer, buffer + total_size, '\0');
+	const void *nul_ptr = memchr(buffer, '\0', total_size);
+	const uint8_t *itr = nul_ptr ? static_cast<const uint8_t *>(nul_ptr) : (buffer + total_size);
 	const uint8_t *varint_buffer = nullptr;
 	size_t varint_size = 0;
 	size_t json_size = itr - buffer;
@@ -6355,8 +6439,37 @@ bool StateReplayer::Impl::parse(StateCreatorInterface &iface, DatabaseInterface 
 		varint_size = (buffer + total_size) - varint_buffer;
 	}
 
-	Document doc;
-	doc.Parse(reinterpret_cast<const char *>(buffer), json_size);
+	struct ParseDocGuard
+	{
+		bool &flag;
+		bool owned;
+		explicit ParseDocGuard(bool &f) : flag(f), owned(!f)
+		{
+			if (owned)
+				flag = true;
+		}
+		~ParseDocGuard()
+		{
+			if (owned)
+				flag = false;
+		}
+	};
+
+	Document fallback_doc;
+	std::vector<char> fallback_buf;
+	ParseDocGuard doc_guard(parse_doc_in_use);
+	Document &doc = doc_guard.owned ? parse_doc : fallback_doc;
+	std::vector<char> &insitu_buf = doc_guard.owned ? parse_buffer : fallback_buf;
+	if (doc_guard.owned)
+	{
+		doc.SetNull();
+		doc.GetAllocator().Clear();
+	}
+	insitu_buf.resize(json_size + 16);
+	if (json_size != 0)
+		memcpy(insitu_buf.data(), buffer, json_size);
+	memset(insitu_buf.data() + json_size, 0, 16);
+	doc.ParseInsitu(insitu_buf.data());
 
 	if (doc.HasParseError())
 	{
@@ -6372,51 +6485,122 @@ bool StateReplayer::Impl::parse(StateCreatorInterface &iface, DatabaseInterface 
 		return false;
 	}
 
-	if (doc.HasMember("applicationInfo") && doc.HasMember("physicalDeviceFeatures"))
-		if (!parse_application_info(iface, doc["applicationInfo"], doc["physicalDeviceFeatures"]))
+	// Fast path for single-section stream archive blobs ("version" + one resource section).
+	if (doc.MemberCount() == 2)
+	{
+		for (auto member_itr = doc.MemberBegin(); member_itr != doc.MemberEnd(); ++member_itr)
+		{
+			const char *name = member_itr->name.GetString();
+			size_t name_len = member_itr->name.GetStringLength();
+			if (name_len == 7 && memcmp(name, "version", 7) == 0)
+				continue;
+
+			switch (name[0])
+			{
+			case 'g':
+				if (name_len == 17 && memcmp(name, "graphicsPipelines", 17) == 0)
+					return parse_graphics_pipelines(iface, resolver, member_itr->value);
+				break;
+			case 's':
+				if (name_len == 13 && memcmp(name, "shaderModules", 13) == 0)
+					return parse_shader_modules(iface, member_itr->value, varint_buffer, varint_size);
+				if (name_len == 8 && memcmp(name, "samplers", 8) == 0)
+					return parse_samplers(iface, member_itr->value);
+				if (name_len == 10 && memcmp(name, "setLayouts", 10) == 0)
+					return parse_descriptor_set_layouts(iface, resolver, member_itr->value);
+				break;
+			case 'c':
+				if (name_len == 16 && memcmp(name, "computePipelines", 16) == 0)
+					return parse_compute_pipelines(iface, resolver, member_itr->value);
+				break;
+			case 'p':
+				if (name_len == 15 && memcmp(name, "pipelineLayouts", 15) == 0)
+					return parse_pipeline_layouts(iface, member_itr->value);
+				break;
+			case 'r':
+				if (name_len == 12 && memcmp(name, "renderPasses", 12) == 0)
+					return parse_render_passes(iface, member_itr->value);
+				if (name_len == 13 && memcmp(name, "renderPasses2", 13) == 0)
+					return parse_render_passes2(iface, member_itr->value);
+				if (name_len == 19 && memcmp(name, "raytracingPipelines", 19) == 0)
+					return parse_raytracing_pipelines(iface, resolver, member_itr->value);
+				break;
+			case 'l':
+				if (name_len == 4 && memcmp(name, "link", 4) == 0)
+					return parse_application_info_link(iface, member_itr->value);
+				break;
+			case 'a':
+				if (name_len == 11 && memcmp(name, "application", 11) == 0)
+				{
+					iface.set_current_application_info(string_to_uint64(member_itr->value.GetString()));
+					return true;
+				}
+				break;
+			default:
+				break;
+			}
+		}
+		return true;
+	}
+
+	auto app_itr = doc.FindMember("applicationInfo");
+	auto pdf_itr = doc.FindMember("physicalDeviceFeatures");
+	if (app_itr != doc.MemberEnd() && pdf_itr != doc.MemberEnd())
+		if (!parse_application_info(iface, app_itr->value, pdf_itr->value))
 			return false;
 
-	if (doc.HasMember("application"))
-		iface.set_current_application_info(string_to_uint64(doc["application"].GetString()));
+	auto cur_app_itr = doc.FindMember("application");
+	if (cur_app_itr != doc.MemberEnd())
+		iface.set_current_application_info(string_to_uint64(cur_app_itr->value.GetString()));
 
-	if (doc.HasMember("link"))
-		if (!parse_application_info_link(iface, doc["link"]))
+	auto link_itr = doc.FindMember("link");
+	if (link_itr != doc.MemberEnd())
+		if (!parse_application_info_link(iface, link_itr->value))
 			return false;
 
-	if (doc.HasMember("shaderModules"))
-		if (!parse_shader_modules(iface, doc["shaderModules"], varint_buffer, varint_size))
+	auto sm_itr = doc.FindMember("shaderModules");
+	if (sm_itr != doc.MemberEnd())
+		if (!parse_shader_modules(iface, sm_itr->value, varint_buffer, varint_size))
 			return false;
 
-	if (doc.HasMember("samplers"))
-		if (!parse_samplers(iface, doc["samplers"]))
+	auto samp_itr = doc.FindMember("samplers");
+	if (samp_itr != doc.MemberEnd())
+		if (!parse_samplers(iface, samp_itr->value))
 			return false;
 
-	if (doc.HasMember("setLayouts"))
-		if (!parse_descriptor_set_layouts(iface, resolver, doc["setLayouts"]))
+	auto dsl_itr = doc.FindMember("setLayouts");
+	if (dsl_itr != doc.MemberEnd())
+		if (!parse_descriptor_set_layouts(iface, resolver, dsl_itr->value))
 			return false;
 
-	if (doc.HasMember("pipelineLayouts"))
-		if (!parse_pipeline_layouts(iface, doc["pipelineLayouts"]))
+	auto pl_itr = doc.FindMember("pipelineLayouts");
+	if (pl_itr != doc.MemberEnd())
+		if (!parse_pipeline_layouts(iface, pl_itr->value))
 			return false;
 
-	if (doc.HasMember("renderPasses"))
-		if (!parse_render_passes(iface, doc["renderPasses"]))
+	auto rp_itr = doc.FindMember("renderPasses");
+	if (rp_itr != doc.MemberEnd())
+		if (!parse_render_passes(iface, rp_itr->value))
 			return false;
 
-	if (doc.HasMember("renderPasses2"))
-		if (!parse_render_passes2(iface, doc["renderPasses2"]))
+	auto rp2_itr = doc.FindMember("renderPasses2");
+	if (rp2_itr != doc.MemberEnd())
+		if (!parse_render_passes2(iface, rp2_itr->value))
 			return false;
 
-	if (doc.HasMember("computePipelines"))
-		if (!parse_compute_pipelines(iface, resolver, doc["computePipelines"]))
+	auto cp_itr = doc.FindMember("computePipelines");
+	if (cp_itr != doc.MemberEnd())
+		if (!parse_compute_pipelines(iface, resolver, cp_itr->value))
 			return false;
 
-	if (doc.HasMember("graphicsPipelines"))
-		if (!parse_graphics_pipelines(iface, resolver, doc["graphicsPipelines"]))
+	auto gp_itr = doc.FindMember("graphicsPipelines");
+	if (gp_itr != doc.MemberEnd())
+		if (!parse_graphics_pipelines(iface, resolver, gp_itr->value))
 			return false;
 
-	if (doc.HasMember("raytracingPipelines"))
-		if (!parse_raytracing_pipelines(iface, resolver, doc["raytracingPipelines"]))
+	auto rtp_itr = doc.FindMember("raytracingPipelines");
+	if (rtp_itr != doc.MemberEnd())
+		if (!parse_raytracing_pipelines(iface, resolver, rtp_itr->value))
 			return false;
 
 	return true;
@@ -9727,53 +9911,37 @@ void StateRecorder::Impl::record_task(StateRecorder *recorder, bool looping)
 	}
 }
 
-static char base64(uint32_t v)
-{
-	if (v == 63)
-		return '/';
-	else if (v == 62)
-		return '+';
-	else if (v >= 52)
-		return char('0' + (v - 52));
-	else if (v >= 26)
-		return char('a' + (v - 26));
-	else
-		return char('A' + v);
-}
-
 static std::string encode_base64(const void *data_, size_t size)
 {
+	static const char b64_table[65] =
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	auto *data = static_cast<const uint8_t *>(data_);
 	size_t num_chars = 4 * ((size + 2) / 3);
-	std::string ret;
-	ret.reserve(num_chars);
+	std::string ret(num_chars, '\0');
+	char *out = &ret[0];
 
-	for (size_t i = 0; i < size; i += 3)
+	size_t i = 0;
+	for (; i + 2 < size; i += 3)
 	{
-		uint32_t code = data[i] << 16;
-		if (i + 1 < size)
-			code |= data[i + 1] << 8;
-		if (i + 2 < size)
-			code |= data[i + 2] << 0;
+		uint32_t code = (uint32_t(data[i]) << 16) | (uint32_t(data[i + 1]) << 8) | uint32_t(data[i + 2]);
+		out[0] = b64_table[(code >> 18) & 63];
+		out[1] = b64_table[(code >> 12) & 63];
+		out[2] = b64_table[(code >> 6) & 63];
+		out[3] = b64_table[code & 63];
+		out += 4;
+	}
 
-		auto c0 = base64((code >> 18) & 63);
-		auto c1 = base64((code >> 12) & 63);
-		auto c2 = base64((code >>  6) & 63);
-		auto c3 = base64((code >>  0) & 63);
+	if (i < size)
+	{
+		uint32_t code = uint32_t(data[i]) << 16;
+		bool has_second = (i + 1 < size);
+		if (has_second)
+			code |= uint32_t(data[i + 1]) << 8;
 
-		auto outbytes = std::min(size - i, size_t(3));
-		if (outbytes == 1)
-		{
-			c2 = '=';
-			c3 = '=';
-		}
-		else if (outbytes == 2)
-			c3 = '=';
-
-		ret.push_back(c0);
-		ret.push_back(c1);
-		ret.push_back(c2);
-		ret.push_back(c3);
+		out[0] = b64_table[(code >> 18) & 63];
+		out[1] = b64_table[(code >> 12) & 63];
+		out[2] = has_second ? b64_table[(code >> 6) & 63] : '=';
+		out[3] = '=';
 	}
 
 	return ret;
@@ -12080,7 +12248,9 @@ bool StateRecorder::Impl::register_application_link_hash(ResourceTag tag, Hash h
 
 bool StateRecorder::Impl::serialize_application_blob_link(Hash hash, ResourceTag tag, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12096,7 +12266,8 @@ bool StateRecorder::Impl::serialize_application_blob_link(Hash hash, ResourceTag
 	link.AddMember("hash", uint64_string(hash, alloc), alloc);
 	doc.AddMember("link", link, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12107,7 +12278,9 @@ bool StateRecorder::Impl::serialize_application_blob_link(Hash hash, ResourceTag
 
 bool StateRecorder::Impl::serialize_sampler(Hash hash, const VkSamplerCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12121,7 +12294,8 @@ bool StateRecorder::Impl::serialize_sampler(Hash hash, const VkSamplerCreateInfo
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("samplers", serialized_samplers, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12133,7 +12307,9 @@ bool StateRecorder::Impl::serialize_sampler(Hash hash, const VkSamplerCreateInfo
 bool StateRecorder::Impl::serialize_descriptor_set_layout(Hash hash, const VkDescriptorSetLayoutCreateInfo &create_info,
                                                           vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12147,7 +12323,8 @@ bool StateRecorder::Impl::serialize_descriptor_set_layout(Hash hash, const VkDes
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("setLayouts", layouts, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12159,7 +12336,9 @@ bool StateRecorder::Impl::serialize_descriptor_set_layout(Hash hash, const VkDes
 bool StateRecorder::Impl::serialize_pipeline_layout(Hash hash, const VkPipelineLayoutCreateInfo &create_info,
                                                     vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12173,7 +12352,8 @@ bool StateRecorder::Impl::serialize_pipeline_layout(Hash hash, const VkPipelineL
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("pipelineLayouts", layouts, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12184,7 +12364,9 @@ bool StateRecorder::Impl::serialize_pipeline_layout(Hash hash, const VkPipelineL
 
 bool StateRecorder::Impl::serialize_render_pass(Hash hash, const VkRenderPassCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12198,7 +12380,8 @@ bool StateRecorder::Impl::serialize_render_pass(Hash hash, const VkRenderPassCre
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("renderPasses", serialized_render_passes, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12209,7 +12392,9 @@ bool StateRecorder::Impl::serialize_render_pass(Hash hash, const VkRenderPassCre
 
 bool StateRecorder::Impl::serialize_render_pass2(Hash hash, const VkRenderPassCreateInfo2 &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12223,7 +12408,8 @@ bool StateRecorder::Impl::serialize_render_pass2(Hash hash, const VkRenderPassCr
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("renderPasses2", serialized_render_passes, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12234,7 +12420,9 @@ bool StateRecorder::Impl::serialize_render_pass2(Hash hash, const VkRenderPassCr
 
 bool StateRecorder::Impl::serialize_graphics_pipeline(Hash hash, const VkGraphicsPipelineCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12253,7 +12441,8 @@ bool StateRecorder::Impl::serialize_graphics_pipeline(Hash hash, const VkGraphic
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("graphicsPipelines", serialized_graphics_pipelines, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12264,7 +12453,9 @@ bool StateRecorder::Impl::serialize_graphics_pipeline(Hash hash, const VkGraphic
 
 bool StateRecorder::Impl::serialize_compute_pipeline(Hash hash, const VkComputePipelineCreateInfo &create_info, vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12278,7 +12469,8 @@ bool StateRecorder::Impl::serialize_compute_pipeline(Hash hash, const VkComputeP
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("computePipelines", serialized_compute_pipelines, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12290,7 +12482,9 @@ bool StateRecorder::Impl::serialize_compute_pipeline(Hash hash, const VkComputeP
 bool StateRecorder::Impl::serialize_raytracing_pipeline(Hash hash, const VkRayTracingPipelineCreateInfoKHR &create_info,
                                                         std::vector<uint8_t> &blob) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
@@ -12304,7 +12498,8 @@ bool StateRecorder::Impl::serialize_raytracing_pipeline(Hash hash, const VkRayTr
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("raytracingPipelines", serialized_raytracing_pipelines, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
@@ -12314,17 +12509,17 @@ bool StateRecorder::Impl::serialize_raytracing_pipeline(Hash hash, const VkRayTr
 }
 
 bool StateRecorder::Impl::serialize_shader_module(Hash hash, const VkShaderModuleCreateInfo &create_info,
-                                                  vector<uint8_t> &blob, ScratchAllocator &blob_allocator) const
+                                                  vector<uint8_t> &blob, ScratchAllocator &) const
 {
-	Document doc;
+	auto &doc = serialize_doc;
+	doc.SetNull();
+	doc.GetAllocator().Clear();
 	doc.SetObject();
 	auto &alloc = doc.GetAllocator();
 
 	Value serialized_shader_modules(kObjectType);
 
 	size_t size = compute_size_varint(create_info.pCode, create_info.codeSize / 4);
-	uint8_t *encoded = static_cast<uint8_t *>(blob_allocator.allocate_raw(size, 64));
-	encode_varint(encoded, create_info.pCode, create_info.codeSize / 4);
 
 	Value varint(kObjectType);
 	varint.AddMember("varintOffset", 0, alloc);
@@ -12338,14 +12533,16 @@ bool StateRecorder::Impl::serialize_shader_module(Hash hash, const VkShaderModul
 	doc.AddMember("version", FOSSILIZE_FORMAT_VERSION, alloc);
 	doc.AddMember("shaderModules", serialized_shader_modules, alloc);
 
-	StringBuffer buffer;
+	auto &buffer = serialize_string_buffer;
+	buffer.Clear();
 	CustomWriter writer(buffer);
 	doc.Accept(writer);
 
-	blob.resize(buffer.GetSize() + 1 + size);
-	memcpy(blob.data(), buffer.GetString(), buffer.GetSize());
-	blob[buffer.GetSize()] = '\0';
-	memcpy(blob.data() + buffer.GetSize() + 1, encoded, size);
+	size_t json_size = buffer.GetSize();
+	blob.resize(json_size + 1 + size);
+	memcpy(blob.data(), buffer.GetString(), json_size);
+	blob[json_size] = '\0';
+	encode_varint(blob.data() + json_size + 1, create_info.pCode, create_info.codeSize / 4);
 	return true;
 }
 
