@@ -54,7 +54,8 @@ public:
 		if (itr == std::end(hash_to_objects))
 			return { static_cast<T>(0), false };
 
-		lru_cache.move_to_front(lru_cache, itr->second);
+		if (itr->second != lru_cache.begin().get())
+			lru_cache.move_to_front(lru_cache, itr->second);
 		return { itr->second->object, true };
 	}
 

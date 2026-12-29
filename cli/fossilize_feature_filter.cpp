@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <vector>
 #include <mutex>
+#include <atomic>
 
 // There is a mismatch in pluralization between extension name and feature structure name which screws up our macros.
 #define VK_ARM_TENSOR_EXTENSION_NAME VK_ARM_TENSORS_EXTENSION_NAME
@@ -710,6 +711,7 @@ struct FeatureFilter::Impl
 	bool stage_limits_are_supported(const VkPipelineShaderStageCreateInfo &info) const;
 
 	std::unordered_set<std::string> enabled_extensions;
+	std::unordered_set<std::string> supported_spirv_extensions;
 
 	DeviceQueryInterface *query = nullptr;
 
@@ -739,10 +741,12 @@ struct FeatureFilter::Impl
 	};
 
 	mutable std::mutex module_to_info_lock;
+	std::atomic<size_t> module_to_info_count{ 0 };
 	std::unordered_map<VkShaderModule, ModuleInfo> module_to_info;
 
 	void init_features(const void *pNext);
 	void init_properties(const void *pNext);
+	void init_spirv_extensions();
 	bool pnext_chain_is_supported(const void *pNext) const;
 	bool validate_module_capabilities(const uint32_t *data, size_t size) const;
 	bool parse_module_info(const uint32_t *data, size_t size, ModuleInfo &info);
@@ -1068,6 +1072,7 @@ bool FeatureFilter::Impl::init(uint32_t api_version_, const char **device_exts, 
 
 	init_features(enabled_features->pNext);
 	init_properties(properties->pNext);
+	init_spirv_extensions();
 
 	return true;
 }
@@ -2335,8 +2340,9 @@ bool FeatureFilter::Impl::pipeline_layout_is_supported(const VkPipelineLayoutCre
 	return pnext_chain_is_supported(info->pNext);
 }
 
-bool FeatureFilter::Impl::validate_spirv_extension(const std::string &ext) const
+void FeatureFilter::Impl::init_spirv_extensions()
 {
+	supported_spirv_extensions.clear();
 	static const struct
 	{
 		const char *spirv_ext;
@@ -2463,19 +2469,18 @@ bool FeatureFilter::Impl::validate_spirv_extension(const std::string &ext) const
 
 	for (auto &mapping : ext_mapping)
 	{
-		if (ext == mapping.spirv_ext)
+		if ((mapping.promoted_core_version && api_version >= mapping.promoted_core_version) ||
+		    enabled_extensions.count(mapping.vulkan_ext) != 0 ||
+		    (*mapping.alt_vulkan_ext != '\0' && enabled_extensions.count(mapping.alt_vulkan_ext) != 0))
 		{
-			if (mapping.promoted_core_version && api_version >= mapping.promoted_core_version)
-				return true;
-			if (enabled_extensions.count(mapping.vulkan_ext) != 0)
-				return true;
-			if (*mapping.alt_vulkan_ext != '\0' && enabled_extensions.count(mapping.alt_vulkan_ext) != 0)
-				return true;
-			break;
+			supported_spirv_extensions.insert(mapping.spirv_ext);
 		}
 	}
+}
 
-	return false;
+bool FeatureFilter::Impl::validate_spirv_extension(const std::string &ext) const
+{
+	return supported_spirv_extensions.count(ext) != 0;
 }
 
 bool FeatureFilter::Impl::validate_module_capability(spv::Capability cap) const
@@ -2904,6 +2909,7 @@ bool FeatureFilter::Impl::validate_module_capability(spv::Capability cap) const
 static std::string extract_string(const uint32_t *words, uint32_t num_words)
 {
 	std::string ret;
+	ret.reserve(std::min<uint32_t>(num_words, 16u) * 4u);
 	for (uint32_t i = 0; i < num_words; i++)
 	{
 		uint32_t w = words[i];
@@ -2924,33 +2930,24 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 	// We've already validated the module, now parse information which is related to API limits.
 	auto num_words = unsigned(size >> 2);
 	spv::Id global_workgroup_size_id = 0;
+	bool seen_entry_point = false;
+	bool has_wg_size_id = false;
 
 	struct Constant
 	{
-		spv::Id id;
 		uint32_t literal;
 		spv::Id constant_id;
 		bool has_constant_id;
 	};
-	std::vector<Constant> constants;
+	std::unordered_map<spv::Id, Constant> constants;
 
-	const auto add_constant = [&](spv::Id id, uint32_t literal)
+	const auto is_needed_wg_size_id = [&](spv::Id id) -> bool
 	{
-		for (auto &c : constants)
-		{
-			if (c.id == id)
-			{
-				c.literal = literal;
-				return;
-			}
-		}
-
-		constants.push_back({ id, literal, 0, false });
-	};
-
-	const auto find_constant = [&](spv::Id id) -> std::vector<Constant>::const_iterator
-	{
-		return std::find_if(constants.begin(), constants.end(), [id](const Constant &c) { return c.id == id; });
+		for (auto &entry : info.deferred_entry_points)
+			for (unsigned i = 0; i < 3; i++)
+				if (entry.wg_size_id[i] == id)
+					return true;
+		return false;
 	};
 
 	unsigned offset = 5;
@@ -2959,13 +2956,22 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 		auto op = static_cast<spv::Op>(data[offset] & 0xffff);
 		unsigned count = (data[offset] >> 16) & 0xffff;
 
+		if (seen_entry_point && op != spv::OpEntryPoint && info.deferred_entry_points.empty())
+		{
+			// Per SPIR-V §2.4 logical layout, all OpEntryPoint instructions precede execution modes,
+			// decorations, types, constants, and functions. If none of the entry points are compute/task/mesh,
+			// there is nothing left to parse.
+			return true;
+		}
+
 		if (op == spv::OpFunction)
 		{
-			// We're now declaring code, so just stop parsing, there cannot be any capability ops after this.
+			// We're now declaring code, so just stop parsing, there cannot be any metadata ops after this.
 			break;
 		}
 		else if (op == spv::OpEntryPoint && count >= 4)
 		{
+			seen_entry_point = true;
 			// Must come first.
 			auto execution_model = spv::ExecutionModel(data[offset + 1]);
 			spv::Id id = data[offset + 2];
@@ -2976,14 +2982,17 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 			    execution_model == spv::ExecutionModelMeshEXT)
 			{
 				DeferredEntryPoint entry = {};
-				entry.name = extract_string(&data[offset + 3], num_words - (offset + 3));
+				entry.name = extract_string(&data[offset + 3], count - 3);
 				entry.execution_model = execution_model;
 				entry.id = id;
-				info.deferred_entry_points.push_back(entry);
+				info.deferred_entry_points.push_back(std::move(entry));
 			}
 		}
 		else if (op == spv::OpExecutionMode || op == spv::OpExecutionModeId)
 		{
+			if (info.deferred_entry_points.empty())
+				return true;
+
 			// Now we can get execution mode.
 			spv::Id id = data[offset + 1];
 			auto mode = spv::ExecutionMode(data[offset + 2]);
@@ -3000,6 +3009,7 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 					{
 						for (unsigned i = 0; i < 3; i++)
 							itr->wg_size_id[i] = data[offset + 3 + i];
+						has_wg_size_id = true;
 					}
 					else
 					{
@@ -3019,6 +3029,9 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 		}
 		else if (op == spv::OpDecorate && count >= 4)
 		{
+			if (info.deferred_entry_points.empty())
+				return true;
+
 			// Now we can get decorations.
 			spv::Id target_id = data[offset + 1];
 			auto dec = spv::Decoration(data[offset + 2]);
@@ -3028,21 +3041,31 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 			}
 			else if (dec == spv::DecorationSpecId)
 			{
-				Constant c = {};
-				c.id = target_id;
+				auto &c = constants[target_id];
 				c.constant_id = data[offset + 3];
 				c.has_constant_id = true;
-				constants.push_back(c);
 			}
 		}
 		else if ((op == spv::OpConstant || op == spv::OpSpecConstant) && count >= 4)
 		{
+			if (info.deferred_entry_points.empty())
+				return true;
+			if (!has_wg_size_id && global_workgroup_size_id == 0)
+				break;
+
 			spv::Id target_id = data[offset + 2];
-			if (count == 4)
-				add_constant(target_id, data[offset + 3]);
+			if (count == 4 && (global_workgroup_size_id != 0 || is_needed_wg_size_id(target_id)))
+			{
+				constants[target_id].literal = data[offset + 3];
+			}
 		}
 		else if ((op == spv::OpSpecConstantComposite || op == spv::OpConstantComposite) && count >= 6)
 		{
+			if (info.deferred_entry_points.empty())
+				return true;
+			if (!has_wg_size_id && global_workgroup_size_id == 0)
+				break;
+
 			spv::Id target_id = data[offset + 2];
 			if (target_id == global_workgroup_size_id)
 			{
@@ -3062,12 +3085,12 @@ bool FeatureFilter::Impl::parse_module_info(const uint32_t *data, size_t size, M
 		{
 			if (entry.wg_size_id[i] != 0)
 			{
-				auto itr = find_constant(entry.wg_size_id[i]);
+				auto itr = constants.find(entry.wg_size_id[i]);
 				if (itr != constants.end())
 				{
-					entry.wg_size_literal[i] = itr->literal;
-					entry.constant_id[i] = itr->constant_id;
-					entry.has_constant_id[i] = itr->has_constant_id;
+					entry.wg_size_literal[i] = itr->second.literal;
+					entry.constant_id[i] = itr->second.constant_id;
+					entry.has_constant_id[i] = itr->second.has_constant_id;
 				}
 				else
 					return false;
@@ -3145,6 +3168,7 @@ bool FeatureFilter::Impl::register_shader_module_info(VkShaderModule module, con
 		{
 			std::lock_guard<std::mutex> holder{module_to_info_lock};
 			module_to_info[module] = std::move(module_info);
+			module_to_info_count.store(module_to_info.size(), std::memory_order_release);
 		}
 		return true;
 	}
@@ -3154,10 +3178,15 @@ bool FeatureFilter::Impl::register_shader_module_info(VkShaderModule module, con
 
 void FeatureFilter::Impl::unregister_shader_module_info(VkShaderModule module)
 {
+	if (module_to_info_count.load(std::memory_order_acquire) == 0)
+		return;
 	std::lock_guard<std::mutex> holder{module_to_info_lock};
 	auto itr = module_to_info.find(module);
 	if (itr != module_to_info.end())
+	{
 		module_to_info.erase(itr);
+		module_to_info_count.store(module_to_info.size(), std::memory_order_release);
+	}
 }
 
 bool FeatureFilter::Impl::validate_module_capabilities(const uint32_t *data, size_t size) const
@@ -3268,7 +3297,7 @@ bool FeatureFilter::Impl::validate_module_capabilities(const uint32_t *data, siz
 				LOGE("Instruction length for OpExtension is wrong.\n");
 				return false;
 			}
-			auto name = extract_string(&data[offset + 1], num_words - (offset + 1));
+			auto name = extract_string(&data[offset + 1], count - 1);
 			if (!validate_spirv_extension(name))
 			{
 				LOGE("SPIR-V extension %s is not supported on this device, ignoring shader module.\n",
@@ -3276,9 +3305,9 @@ bool FeatureFilter::Impl::validate_module_capabilities(const uint32_t *data, siz
 				return false;
 			}
 		}
-		else if (op == spv::OpFunction)
+		else if (op == spv::OpMemoryModel || op == spv::OpFunction)
 		{
-			// We're now declaring code, so just stop parsing, there cannot be any capability ops after this.
+			// Per SPIR-V §2.4 logical layout, all OpCapability and OpExtension instructions precede OpMemoryModel.
 			break;
 		}
 		offset += count;
@@ -4067,6 +4096,9 @@ bool FeatureFilter::Impl::stage_limits_are_supported(const VkPipelineShaderStage
 		// Shouldn't happen. Only happens for invalid input.
 		return true;
 	}
+
+	if (module_to_info_count.load(std::memory_order_acquire) == 0)
+		return true;
 
 	std::lock_guard<std::mutex> holder{module_to_info_lock};
 

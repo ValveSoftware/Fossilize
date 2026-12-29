@@ -27,6 +27,7 @@
 #include "fossilize_errors.hpp"
 #include <mutex>
 #include <memory>
+#include <atomic>
 
 // VALVE: do exports without .def file, see vk_layer.h for definition on non-Windows platforms
 #ifdef _MSC_VER
@@ -61,14 +62,31 @@ static DeviceTable deviceDispatch;
 static unordered_map<void *, unique_ptr<Instance>> instanceData;
 static unordered_map<void *, unique_ptr<Device>> deviceData;
 
+// Lock-free seqlock cache for the single-device common case.
+static atomic<uint64_t> fastDeviceSeq{ 0 };
+static atomic<void *> fastDeviceKey{ nullptr };
+static atomic<Device *> fastDeviceLayer{ nullptr };
+
+static Device *get_device_layer_by_key(void *key)
+{
+	uint64_t seq0 = fastDeviceSeq.load(memory_order_acquire);
+	if ((seq0 & 1u) == 0)
+	{
+		void *cachedKey = fastDeviceKey.load(memory_order_acquire);
+		Device *cachedLayer = fastDeviceLayer.load(memory_order_acquire);
+		uint64_t seq1 = fastDeviceSeq.load(memory_order_acquire);
+		if (seq0 == seq1 && cachedKey == key && cachedLayer != nullptr)
+			return cachedLayer;
+	}
+
+	// Need to hold a lock while querying the global hashmap, but not after it.
+	lock_guard<mutex> holder{ globalLock };
+	return getLayerData(key, deviceData);
+}
+
 static Device *get_device_layer(VkDevice device)
 {
-	// Need to hold a lock while querying the global hashmap, but not after it.
-	Device *layer = nullptr;
-	void *key = getDispatchKey(device);
-	lock_guard<mutex> holder{ globalLock };
-	layer = getLayerData(key, deviceData);
-	return layer;
+	return get_device_layer_by_key(getDispatchKey(device));
 }
 
 static Instance *get_instance_layer(VkPhysicalDevice gpu)
@@ -174,8 +192,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateDevice(VkPhysicalDevice gpu, const V
 
 	{
 		lock_guard<mutex> holder{globalLock};
-		auto *device = createLayerData(getDispatchKey(*pDevice), deviceData);
+		void *key = getDispatchKey(*pDevice);
+		auto *device = createLayerData(key, deviceData);
 		device->init(gpu, *pDevice, layer, device_pnext, initDeviceTable(*pDevice, fpGetDeviceProcAddr, deviceDispatch));
+		if (fastDeviceKey.load(memory_order_relaxed) == nullptr)
+		{
+			fastDeviceSeq.fetch_add(1, memory_order_acq_rel);
+			fastDeviceKey.store(key, memory_order_release);
+			fastDeviceLayer.store(device, memory_order_release);
+			fastDeviceSeq.fetch_add(1, memory_order_release);
+		}
 	}
 
 	return VK_SUCCESS;
@@ -1273,13 +1299,27 @@ static PFN_vkVoidFunction interceptInstanceCommand(const char *pName)
 
 static VKAPI_ATTR void VKAPI_CALL DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator)
 {
-	lock_guard<mutex> holder{ globalLock };
-
 	void *key = getDispatchKey(device);
-	auto *layer = getLayerData(key, deviceData);
+	unique_ptr<Device> layer;
+	{
+		lock_guard<mutex> holder{ globalLock };
+		if (fastDeviceKey.load(memory_order_relaxed) == key)
+		{
+			fastDeviceSeq.fetch_add(1, memory_order_acq_rel);
+			fastDeviceKey.store(nullptr, memory_order_release);
+			fastDeviceLayer.store(nullptr, memory_order_release);
+			fastDeviceSeq.fetch_add(1, memory_order_release);
+		}
+		auto itr = deviceData.find(key);
+		if (itr != end(deviceData))
+		{
+			layer = move(itr->second);
+			deviceData.erase(itr);
+		}
+	}
 
-	layer->getTable()->DestroyDevice(device, pAllocator);
-	destroyLayerData(key, deviceData);
+	if (layer)
+		layer->getTable()->DestroyDevice(device, pAllocator);
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice device, const VkSamplerCreateInfo *pCreateInfo,
@@ -1288,14 +1328,14 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice device, const VkSam
 	auto *layer = get_device_layer(device);
 	auto res = layer->getTable()->CreateSampler(device, pCreateInfo, pCallbacks, pSampler);
 
-	// If included, this cannot affect compilation. Avoids error spam due to "missing pNext type".
-	if (findpNext(pCreateInfo, VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT))
-		return res;
-
 	// Safety against this being called through instance get proc address.
 	// We conservatively allow that case to hook this entry point.
 	if (res == VK_SUCCESS && layer->getInstance()->recordsImmutableSamplers())
 	{
+		// If included, this cannot affect compilation. Avoids error spam due to "missing pNext type".
+		if (findpNext(pCreateInfo, VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT))
+			return res;
+
 		if (!layer->getRecorder().record_sampler(*pSampler, *pCreateInfo))
 			LOGW_LEVEL("Failed to record sampler, usually caused by unsupported pNext.\n");
 	}
@@ -1481,9 +1521,7 @@ static VKAPI_ATTR void VKAPI_CALL CmdBindPipeline(
 		VkPipelineBindPoint                         pipelineBindPoint,
 		VkPipeline                                  pipeline)
 {
-	Device *layer = nullptr;
-	void *key = getDispatchKey(commandBuffer);
-	layer = getLayerData(key, deviceData);
+	Device *layer = get_device_layer_by_key(getDispatchKey(commandBuffer));
 	layer->getTable()->CmdBindPipeline(commandBuffer, pipelineBindPoint, pipeline);
 
 	// Safety if we conservatively hook the entry point for whatever reason.

@@ -42,8 +42,10 @@ public:
 	inline void data(const T *data_, size_t size)
 	{
 		size /= sizeof(*data_);
+		Hash local_h = h;
 		for (size_t i = 0; i < size; i++)
-			h = (h * 0x100000001b3ull) ^ data_[i];
+			local_h = (local_h * 0x100000001b3ull) ^ data_[i];
+		h = local_h;
 	}
 
 	inline void u32(uint32_t value)
@@ -81,17 +83,19 @@ public:
 
 	inline void string(const char *str)
 	{
+		Hash local_h = (h * 0x100000001b3ull) ^ 0xffu;
 		char c;
-		u32(0xff);
 		while ((c = *str++) != '\0')
-			u32(uint8_t(c));
+			local_h = (local_h * 0x100000001b3ull) ^ uint8_t(c);
+		h = local_h;
 	}
 
 	inline void string(const std::string &str)
 	{
-		u32(0xff);
-		for (auto &c : str)
-			u32(uint8_t(c));
+		Hash local_h = (h * 0x100000001b3ull) ^ 0xffu;
+		for (auto c : str)
+			local_h = (local_h * 0x100000001b3ull) ^ uint8_t(c);
+		h = local_h;
 	}
 
 	inline Hash get() const
