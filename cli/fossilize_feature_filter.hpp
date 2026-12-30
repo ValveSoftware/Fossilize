@@ -268,6 +268,7 @@ public:
 
 	bool supports_scalar_block_layout() const;
 	bool supports_maintenance4() const;
+	bool supports_maintenance8() const;
 	bool supports_maintenance9() const;
 
 private:

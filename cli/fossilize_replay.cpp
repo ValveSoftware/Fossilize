@@ -2417,6 +2417,7 @@ struct ThreadedReplayer : StateCreatorInterface
 			bool unexpected_failure = false;
 
 			validation_opts.SetScalarBlockLayout(device->get_feature_filter().supports_scalar_block_layout());
+			validation_opts.SetAllowOffsetTextureOperand(device->get_feature_filter().supports_maintenance8());
 			validation_opts.SetAllowVulkan32BitBitwise(device->get_feature_filter().supports_maintenance9());
 
 			// Speed boost.
