@@ -939,14 +939,17 @@ struct ThreadedReplayer : StateCreatorInterface
 			return;
 		}
 
-		unsigned current_completed = completed_count[index];
+		// Parent parsing can sit behind a whole batch of ordinary pipelines
+		// on the same FIFO. Keep the join specific to this context, but
+		// count progress on any context for the no-progress watchdog.
+		uint64_t last_progress = completed_work;
 		unsigned num_second_timeouts = 0;
 
 		do
 		{
-			bool signalled = work_done_condition[index].wait_for(
+			work_done_condition[index].wait_for(
 					lock, std::chrono::seconds(1),
-					[&]() -> bool { return current_completed != completed_count[index]; });
+					[&]() -> bool { return last_progress != completed_work; });
 
 			// Fire off a heartbeat every 500ms. No need to overwhelm the parent process.
 			auto new_time = std::chrono::steady_clock::now();
@@ -957,7 +960,7 @@ struct ThreadedReplayer : StateCreatorInterface
 				last_heartbeat = new_time;
 			}
 
-			if (!signalled && completed_count[index] == current_completed)
+			if (completed_work == last_progress)
 				num_second_timeouts++;
 			else
 				num_second_timeouts = 0;
@@ -969,7 +972,7 @@ struct ThreadedReplayer : StateCreatorInterface
 				exit(2);
 			}
 
-			current_completed = completed_count[index];
+			last_progress = completed_work;
 		} while (queued_count[index] != completed_count[index]);
 
 		heartbeat();
@@ -1807,6 +1810,7 @@ struct ThreadedReplayer : StateCreatorInterface
 				unsigned context_index = work_item.memory_context_index;
 				lock_guard<mutex> lock(pipeline_work_queue_mutex);
 				completed_count[context_index]++;
+				completed_work++;
 
 				// Makes sense to signal main thread now.
 				// If we have a timeout, we need to keep the dispatcher thread aware of the progress,
@@ -3527,6 +3531,7 @@ struct ThreadedReplayer : StateCreatorInterface
 
 	unsigned queued_count[NUM_MEMORY_CONTEXTS] = {};
 	unsigned completed_count[NUM_MEMORY_CONTEXTS] = {};
+	uint64_t completed_work = 0;
 	unsigned thread_initialized_count = 0;
 	std::condition_variable work_available_condition;
 	std::condition_variable work_done_condition[NUM_MEMORY_CONTEXTS];
