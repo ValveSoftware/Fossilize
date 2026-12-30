@@ -530,8 +530,34 @@ static bool run_test(const FeatureFilter &filter, const Test &test, VkShaderModu
 	return true;
 }
 
+static bool test_maintenance8()
+{
+	const char *ext = VK_KHR_MAINTENANCE_8_EXTENSION_NAME;
+	VkPhysicalDeviceMaintenance8FeaturesKHR maintenance8 =
+		{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR };
+	VkPhysicalDeviceFeatures2 features = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+	VkPhysicalDeviceProperties2 props = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+	features.pNext = &maintenance8;
+
+	// Enabling the extension alone does not enable Offset on non-gather operations.
+	FeatureFilter disabled;
+	if (!disabled.init(VK_API_VERSION_1_3, &ext, 1, &features, &props) || disabled.supports_maintenance8())
+		return false;
+
+	maintenance8.maintenance8 = VK_TRUE;
+	FeatureFilter enabled;
+	if (!enabled.init(VK_API_VERSION_1_3, &ext, 1, &features, &props) || !enabled.supports_maintenance8())
+		return false;
+
+	FeatureFilter null_device;
+	return null_device.init_null_device() && null_device.supports_maintenance8();
+}
+
 int main()
 {
+	if (!test_maintenance8())
+		return EXIT_FAILURE;
+
 	const char *ext = VK_EXT_MESH_SHADER_EXTENSION_NAME;
 
 	VkPhysicalDeviceFeatures2 pdf2 =
